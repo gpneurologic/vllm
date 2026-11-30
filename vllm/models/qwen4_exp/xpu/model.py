@@ -233,6 +233,90 @@ def _maybe_lm_head_fp8(model: nn.Module) -> None:
         convert_lm_head_fp8(model)
 
 
+class _VisionInt8DequantMethod:
+    """INT8 weight-only for the vision encoder's linears. XPU has no INT8 weight GEMM, so each
+    call expands the layer's codes to BF16 just before the matmul (a few MB, freed right after):
+    the weights stay at one byte per parameter, and the result matches what was scored offline
+    (codes * float32 scales, rounded once to BF16)."""
+
+    def process_weights_after_loading(self, layer: nn.Module) -> None:
+        pass
+
+    def apply(self, layer: nn.Module, x: torch.Tensor, bias: torch.Tensor | None = None) -> torch.Tensor:
+        w = layer.weight
+        n, k = w.shape
+        g = layer.int8_group
+        wd = (w.view(n, k // g, g).float() * layer.weight_scale.unsqueeze(-1)).view(n, k).to(x.dtype)
+        return torch.nn.functional.linear(x, wd, bias)
+
+
+def _vision_owner() -> int | None:
+    """VLLM_QWEN4_VISION_OWNER=<TP rank>: only that rank keeps and runs the vision encoder; it
+    encodes every image and broadcasts the image tokens to the other ranks (which free their
+    copy). Needs --mm-encoder-tp-mode data (full, unsplit encoder layers) and, for now, the INT8
+    encoder (VLLM_QWEN4_VISION_INT8). Pair with VLLM_XPU_EP_SPLIT so the owner holds fewer
+    experts and all cards stay even."""
+    v = os.environ.get("VLLM_QWEN4_VISION_OWNER", "").strip()
+    return int(v) if v.isdigit() else None
+
+
+def _maybe_vision_int8(model: nn.Module) -> None:
+    """VLLM_QWEN4_VISION_INT8=<dir>: the vision encoder's linears in INT8 weight-only, from
+    AutoRound codes + per-group scales in <dir>/<module>.q.pt (made by ~/visiontest/
+    vis_autoround.py with BITS=8; measured 3.5-4.4% relative error on the encoder output vs
+    2.5-4.2% for BF16, 8.5-9.1% for FP8). Halves the encoder's memory: 0.84 -> ~0.42 GiB per GPU
+    (the encoder is replicated on every GPU: 16 heads do not split over TP3)."""
+    d = os.environ.get("VLLM_QWEN4_VISION_INT8")
+    visual = getattr(model, "visual", None)
+    if not d or not isinstance(visual, nn.Module) or next(visual.parameters(), None) is None:
+        return
+    from vllm.model_executor.layers.linear import LinearBase, UnquantizedLinearMethod
+
+    n = saved = 0
+    missing = []
+    for name, mod in visual.named_modules():
+        if not (isinstance(mod, LinearBase) and isinstance(mod.quant_method, UnquantizedLinearMethod)
+                and getattr(mod, "weight", None) is not None and mod.weight.dim() == 2):
+            continue
+        f = os.path.join(d, f"{name}.q.pt")
+        if not os.path.exists(f):
+            missing.append(name)
+            continue
+        q = torch.load(f, map_location="cpu")
+        codes, scales, g = q["codes"], q["scales"].float(), int(q["group"])
+        if tuple(codes.shape) != tuple(mod.weight.shape) or codes.shape[1] % g:
+            raise ValueError(f"vision INT8 {name}: codes {tuple(codes.shape)} (group {g}) "
+                             f"vs weight {tuple(mod.weight.shape)}")
+        dev = mod.weight.device
+        saved += mod.weight.numel() * mod.weight.element_size() - codes.numel() - scales.numel() * 4
+        mod.weight = nn.Parameter(codes.to(dev), requires_grad=False)
+        mod.weight_scale = nn.Parameter(scales.to(dev), requires_grad=False)
+        mod.int8_group = g
+        mod.quant_method = _VisionInt8DequantMethod()
+        n += 1
+    owner = _vision_owner()
+    if owner is not None:
+        from vllm.distributed import get_tensor_model_parallel_rank
+
+        if get_tensor_model_parallel_rank() != owner:
+            freed = 0
+            for mod in visual.modules():
+                if isinstance(getattr(mod, "quant_method", None), _VisionInt8DequantMethod):
+                    freed += mod.weight.numel() * mod.weight.element_size()
+                    freed += mod.weight_scale.numel() * mod.weight_scale.element_size()
+                    mod.weight = nn.Parameter(mod.weight.new_empty(0), requires_grad=False)
+                    mod.weight_scale = nn.Parameter(mod.weight_scale.new_empty(0), requires_grad=False)
+            saved += freed
+            logger.info("Vision encoder lives on TP rank %d: freed this rank's INT8 copy (%.0f MiB)",
+                        owner, freed / 2**20)
+    torch.accelerator.empty_cache()
+    logger.info("Vision encoder: %d linears in INT8 weight-only from %s (%.0f MiB saved)",
+                n, d, saved / 2**20)
+    if missing:
+        logger.warning("Vision encoder: no INT8 file for %d linears, kept as is: %s",
+                       len(missing), ", ".join(missing[:6]))
+
+
 def _maybe_hc_fp8(model: nn.Module) -> None:
     """VLLM_QWEN4_HC_FP8=1: the hyper-connection mix linears in FP8 weight-only
     (per-row scale, oneDNN fp8_gemm_w8a16). They are replicated on every TP rank
@@ -1142,8 +1226,14 @@ class Qwen4ExpForCausalLM(
             ignore_unexpected_suffixes=_QWEN4_EXP_IGNORED_MISSING_SUFFIXES.copy(),
         )
         loaded = loader.load_weights(weights, mapper=mapper)
-        _maybe_lm_head_fp8(self)
-        _maybe_hc_fp8(self)
+        # Inside Qwen4ExpForConditionalGeneration the parent converts once, after ALL weights:
+        # with the vision encoder loaded, the checkpoint's language-model weights are not one
+        # contiguous run, so this load_weights is called several times, and converting here
+        # (FP8 lm_head / hyper-connections) broke the later calls (bf16 into fp8 parameters).
+        if not getattr(self, "_defer_weight_conversions", False):
+            _maybe_lm_head_fp8(self)
+            _maybe_hc_fp8(self)
+            _maybe_vision_int8(self)
         return loaded
 
 
@@ -1246,6 +1336,8 @@ class Qwen4ExpForConditionalGeneration(
                 vllm_config=vllm_config,
                 prefix=maybe_prefix(prefix, "language_model"),
             )
+        # weight conversions run once in this class's load_weights, after every weight
+        self.language_model._defer_weight_conversions = True
 
         self.make_empty_intermediate_tensors = (
             self.language_model.make_empty_intermediate_tensors
@@ -1334,7 +1426,53 @@ class Qwen4ExpForConditionalGeneration(
             self._clear_deepstack_input_embeds(inputs_embeds.size(0))
         return hidden_states
 
+    def _process_image_input(self, image_input):
+        """With VLLM_QWEN4_VISION_OWNER: the owner rank encodes all images; the image tokens
+        (total x out_hidden_size, bf16) are broadcast to the other TP ranks, which know the
+        size from the image grids. All ranks run the same steps, so they meet here together."""
+        owner = _vision_owner()
+        if owner is None or image_input["type"] == "image_embeds":
+            return super()._process_image_input(image_input)
+        from vllm.distributed import get_tp_group
+
+        tp = get_tp_group()
+        grid_thw = image_input["image_grid_thw"]
+        merge = self.visual.spatial_merge_size
+        sizes = (grid_thw.prod(-1) // merge // merge).tolist()
+        pixel_values = image_input["pixel_values"]
+        if tp.rank_in_group == owner:
+            emb = self.visual(pixel_values, grid_thw=grid_thw).contiguous()
+        else:
+            emb = torch.empty((int(sum(sizes)), self.visual.out_hidden_size),
+                              dtype=self.visual.dtype, device=pixel_values.device)
+        emb = tp.broadcast(emb, src=owner)
+        return emb.split(sizes)
+
+    def is_unused_checkpoint_weight(self, name: str) -> bool:
+        """With P2P expert loading the routed experts come from p2p_experts, not the iterator."""
+        if getattr(self, "_p2p_experts", None) is None:
+            from vllm.models.qwen4_exp.xpu import p2p_experts
+
+            self._p2p_experts = p2p_experts.enabled()
+        if self._p2p_experts:
+            from vllm.models.qwen4_exp.xpu.p2p_experts import is_p2p_expert
+
+            return is_p2p_expert(name)
+        return False
+
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
+        if getattr(self, "_p2p_experts", None) is None:
+            from vllm.models.qwen4_exp.xpu import p2p_experts
+
+            self._p2p_experts = p2p_experts.enabled()
+        if self._p2p_experts:
+            import itertools
+
+            from vllm.config import get_current_vllm_config
+            from vllm.models.qwen4_exp.xpu.p2p_experts import p2p_expert_weights
+
+            weights = itertools.chain(weights, p2p_expert_weights(
+                self, get_current_vllm_config().model_config.model))
         mapper = self.hf_to_vllm_mapper | WeightsMapper(
             orig_to_new_substr={"mtp.": None},
             orig_to_new_prefix={"visual.": None} if self.language_model_only else {},
@@ -1355,6 +1493,7 @@ class Qwen4ExpForConditionalGeneration(
         loaded = loader.load_weights(weights, mapper=mapper)
         _maybe_lm_head_fp8(self)
         _maybe_hc_fp8(self)
+        _maybe_vision_int8(self)
         return loaded
 
     @classmethod

@@ -19,6 +19,34 @@ from vllm.model_executor.layers.fused_moe.experts.rocm_aiter_moe import (
 logger = init_logger(__name__)
 
 
+def _ep_split_override(ep_size: int, ep_rank: int, global_num_experts: int,
+                       layer_name: str) -> tuple[int, int] | None:
+    """VLLM_XPU_EP_SPLIT="c0,c1,c2;c0,c1,c2;...": per-rank routed-expert counts, one pattern
+    per MoE layer (by the layer index in its name, cycled). Each pattern must have ep_size
+    positive counts summing to the expert count. Evens out free memory when one card carries
+    more fixed overhead (card 0 gets extra driver memory from every vLLM process) or hosts a
+    module the others do not (e.g. the vision encoder). Linear placement only. Returns
+    (first expert, count) for this rank, or None for the default split."""
+    import os
+    import re
+
+    spec = os.environ.get("VLLM_XPU_EP_SPLIT", "").strip()
+    if not spec or ep_size <= 1:
+        return None
+    try:
+        pats = [[int(c) for c in pat.split(",")] for pat in spec.split(";") if pat.strip()]
+    except ValueError:
+        pats = []
+    if not pats or not all(len(c) == ep_size and sum(c) == global_num_experts and min(c) > 0
+                           for c in pats):
+        logger.warning_once("ignoring VLLM_XPU_EP_SPLIT=%r (need %d counts summing to %d "
+                            "per pattern)", spec, ep_size, global_num_experts)
+        return None
+    m = re.search(r"layers\.(\d+)\.", layer_name or "")
+    counts = pats[(int(m.group(1)) if m else 0) % len(pats)]
+    return sum(counts[:ep_rank]), counts[ep_rank]
+
+
 def determine_expert_map(
     ep_size: int,
     ep_rank: int,
@@ -191,6 +219,7 @@ class ExpertMapManager:
         enable_eplb: bool,
         num_fused_shared_experts: int = 0,
         rocm_aiter_enabled: bool = False,
+        layer_name: str = "",
     ):
         """Initialize expert map manager.
 
@@ -211,6 +240,8 @@ class ExpertMapManager:
         """
         self.global_num_experts = global_num_experts
         self.moe_parallel_config = moe_parallel_config
+        self.layer_name = layer_name
+        self.enable_eplb = enable_eplb
         self.num_fused_shared_experts = num_fused_shared_experts
         self.rocm_aiter_enabled = rocm_aiter_enabled
         self.top_k = top_k
@@ -351,6 +382,14 @@ class ExpertMapManager:
         if self._expert_map is None:
             return global_id
 
+        if not getattr(self, "enable_eplb", False):
+            # Without EPLB the map never changes in place: look it up on the CPU instead of a
+            # device read (and sync) per loaded checkpoint tensor.
+            cache = getattr(self, "_expert_map_cpu", None)
+            if cache is None or cache[0] is not self._expert_map:
+                cache = (self._expert_map, self._expert_map.tolist())
+                self._expert_map_cpu = cache
+            return cache[1][global_id]
         return self._expert_map[global_id].item()
 
     def is_local_expert(self, global_id: int) -> bool:
@@ -448,6 +487,19 @@ class ExpertMapManager:
                 num_fused_shared_experts=self.num_fused_shared_experts,
                 return_expert_mask=self.rocm_aiter_enabled,
             )
+
+        split = (None if (self._placement_strategy != "linear" or self.num_fused_shared_experts
+                          or getattr(self, "enable_eplb", False))
+                 else _ep_split_override(self.ep_size, self.ep_rank, self.global_num_experts,
+                                         getattr(self, "layer_name", "")))
+        if split is not None and self._expert_map is not None:
+            start, count = split
+            emap = torch.full_like(self._expert_map, -1)
+            emap[start:start + count] = torch.arange(count, dtype=emap.dtype, device=emap.device)
+            self._expert_map = emap
+            self._local_num_experts = count
+            if self._expert_mask is not None:
+                self._expert_mask[: self.global_num_experts] = (emap > -1).to(self._expert_mask.dtype)
 
         self._local_num_experts += self.num_fused_shared_experts
 

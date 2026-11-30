@@ -627,6 +627,11 @@ class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts)
         best = allp[..., 0].argmax(dim=-1, keepdim=True)
         return allp[..., 1].gather(1, best).squeeze(1).long()
 
+    def is_unused_checkpoint_weight(self, name: str) -> bool:
+        """The draft model loads only the mtp.* tensors (all in one shard of the checkpoint), so
+        the loader can skip every other shard instead of reading the whole checkpoint again."""
+        return not name.startswith("mtp.")
+
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
         def remap_weight_names():
             for name, weight in weights:

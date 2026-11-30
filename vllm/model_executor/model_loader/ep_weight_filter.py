@@ -28,6 +28,28 @@ def parse_expert_id(weight_name: str) -> int | None:
     return int(m.group(1)) if m else None
 
 
+def _ep_split_union(num_experts: int, ep_size: int, ep_rank: int) -> set[int] | None:
+    """With VLLM_XPU_EP_SPLIT (per-layer expert counts, see fused_moe/expert_map_manager.py), the
+    experts this rank owns in any layer: the union of its range over all patterns. A rank then
+    reads at most a few experts it does not own in some layers; the loader drops those."""
+    import os
+
+    spec = os.environ.get("VLLM_XPU_EP_SPLIT", "").strip()
+    if not spec:
+        return None
+    try:
+        pats = [[int(c) for c in p.split(",")] for p in spec.split(";") if p.strip()]
+    except ValueError:
+        return None
+    if not pats or not all(len(c) == ep_size and sum(c) == num_experts and min(c) > 0 for c in pats):
+        return None
+    ids: set[int] = set()
+    for c in pats:
+        start = sum(c[:ep_rank])
+        ids.update(range(start, start + c[ep_rank]))
+    return ids
+
+
 def compute_local_expert_ids(
     num_experts: int,
     ep_size: int,
@@ -54,6 +76,9 @@ def compute_local_expert_ids(
         return None
 
     if placement == "linear":
+        split = _ep_split_union(num_experts, ep_size, ep_rank)
+        if split is not None:
+            return split
         base = num_experts // ep_size
         remainder = num_experts % ep_size
         start = ep_rank * base + min(ep_rank, remainder)
@@ -114,6 +139,8 @@ def should_skip_weight(
     # Only skip heavy weight tensors, never scale/metadata tensors.
     # Scale tensors are tiny and some backends need them from ALL experts
     # (e.g. FlashInfer NVFP4 computes a global max of activation scales).
-    if not weight_name.endswith((".weight", ".weight_packed")):
+    # ".qweight": GPTQ / AutoRound INT4 experts (their qzeros and scales are kept).
+    # GPTQ / AutoRound experts: qzeros, scales and g_idx are only used with their own qweight.
+    if not weight_name.endswith((".weight", ".weight_packed", ".qweight", ".qzeros", ".scales", ".g_idx")):
         return False
     return eid not in local_expert_ids
