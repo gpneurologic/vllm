@@ -87,8 +87,19 @@ class CheckpointFiles:
                 self.index[k] = (f, base + a, b - a, v["dtype"], v["shape"])
 
     def tensor(self, name: str) -> torch.Tensor:
+        """A whole tensor, read with pread. The shard mmaps are MADV_RANDOM (for the
+        Engram row lookups in rows()), so copying a whole tensor through the mmap
+        page-faults 4 KiB at a time without readahead: the DSpark draft's ~7 GB of
+        mtp.* tensors took ~150 s that way."""
         f, off, nb, dt, shape = self.index[name]
-        buf = np.frombuffer(self.maps[f], dtype=np.uint8, count=nb, offset=off).copy()
+        buf = np.empty(nb, dtype=np.uint8)
+        mv = memoryview(buf)
+        got = 0
+        while got < nb:
+            r = os.preadv(self.fds[f], [mv[got:]], off + got)
+            if r <= 0:
+                raise OSError(f"short read of {name} in {f} at {got}/{nb}")
+            got += r
         return torch.from_numpy(buf).view(_DT[dt]).view(shape)
 
     def span(self, names: list[str]) -> tuple[str, int, int]:

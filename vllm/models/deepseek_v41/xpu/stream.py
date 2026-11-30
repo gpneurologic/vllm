@@ -52,6 +52,73 @@ STREAM_DIR = os.environ.get("VLLM_DS41_STREAM_DIR")
 # VLLM_DS41_STREAM_TIMING=1: host time per streamed MoE call (routing sync,
 # ensure, kernel launch); =2 also syncs after the kernel (GPU time; slower).
 TIMING = int(os.environ.get("VLLM_DS41_STREAM_TIMING", "0") or 0)
+# Speed what-if (garbage weights!): background reads skip the disk and the host copy
+# and take piece_bytes / (GB/s / reader threads), e.g. 35 to emulate NVMe->VRAM P2P.
+_FAKE_GBPS = float(os.environ.get("VLLM_DS41_FAKE_READ_GBPS", "0") or 0)
+# Host RAM what-if: VLLM_DS41_MALLOC_TRIM=1 asks glibc to return freed heap memory to the
+# OS (malloc_trim) at stream init and at each 30 s stats line, logging RssAnon before/after.
+_TRIM = os.environ.get("VLLM_DS41_MALLOC_TRIM", "0") == "1"
+
+
+def _rss_anon_mib() -> int:
+    try:
+        for line in open("/proc/self/status"):
+            if line.startswith("RssAnon:"):
+                return int(line.split()[1]) // 1024
+    except OSError:
+        pass
+    return -1
+
+
+def _malloc_trim(tag: str) -> None:
+    if not _TRIM:
+        return
+    import ctypes
+
+    before = _rss_anon_mib()
+    t = time.perf_counter()
+    ctypes.CDLL("libc.so.6").malloc_trim(0)
+    logger.info("malloc_trim (%s): RssAnon %d -> %d MiB in %.2f s", tag, before,
+                _rss_anon_mib(), time.perf_counter() - t)
+    _dump_cpu_objects(tag)
+
+
+_DUMPS = int(os.environ.get("VLLM_DS41_CPU_TENSORS", "0") or 0)
+
+
+def _dump_cpu_objects(tag: str) -> None:
+    """VLLM_DS41_CPU_TENSORS=N: at the first N trim points, log the largest live CPU torch
+    storages and numpy arrays owning memory (what holds the worker's host RAM)."""
+    global _DUMPS
+    if _DUMPS <= 0:
+        return
+    _DUMPS -= 1
+    import gc
+
+    import numpy as np
+
+    t = time.perf_counter()
+    stor: dict = {}
+    for o in gc.get_objects():
+        try:
+            if isinstance(o, torch.Tensor) and o.device.type == "cpu":
+                s = o.untyped_storage()
+                k = s.data_ptr()
+                if k and k not in stor:
+                    stor[k] = (s.nbytes(), f"tensor {tuple(o.shape)} {o.dtype}"
+                               f"{' pinned' if o.is_pinned() else ''}")
+            elif isinstance(o, np.ndarray) and o.flags.owndata and not isinstance(o, np.memmap):
+                k = o.ctypes.data
+                if k and k not in stor:
+                    stor[k] = (o.nbytes, f"numpy {o.shape} {o.dtype}")
+        except Exception:  # noqa: BLE001
+            continue
+    items = sorted(stor.values(), key=lambda x: -x[0])
+    total = sum(n for n, _ in items)
+    logger.info("cpu objects (%s): %d storages, %.0f MiB total, top: %s (scan %.1f s)", tag,
+                len(items), total / 2**20,
+                "; ".join(f"{n / 2**20:.0f} MiB {d}" for n, d in items[:12]),
+                time.perf_counter() - t)
 
 
 _C_READER_SRC = r"""
@@ -232,7 +299,11 @@ class StreamCache:
         self._landing: deque = deque()  # (key, slot, event): copy issued, table entry not yet
         self._landing_keys: set = set()
         self.step_twophase = os.environ.get("VLLM_DS41_STEP_TWOPHASE", "1") == "1"
-        self.staging = _Staging(int(os.environ.get("VLLM_DS41_STAGING", "32")), self.block)
+        n_staging = int(os.environ.get("VLLM_DS41_STAGING", "32"))
+        self.p2p = None
+        if os.environ.get("VLLM_DS41_P2P", "0") == "1":
+            self._setup_p2p(files, n_staging)
+        self.staging = self.p2p_staging if self.p2p is not None else _Staging(n_staging, self.block)
         # Plain streaming waits on its reads and wants many threads (16: 17.7 vs 17.0 tok/s at 4);
         # skip/step modes read in the background, where fewer threads mean less CPU contention
         # on the 8 cores (full skip 24.3 -> 26.4 tok/s at 4). With background reads in 2 pieces,
@@ -296,6 +367,41 @@ class StreamCache:
                         f"{p}x{wt}" for p, wt in files), n_slots,
                     n_slots / n_layers, n_slots * self.raw / 2**30, device, self.n_threads,
                     len(self.staging.bufs), "pinned" if self.staging.pinned else "pageable")
+        _malloc_trim("stream init")
+
+    def _setup_p2p(self, files, n_staging: int) -> None:
+        """NVMe -> VRAM reads (p2p.py, p2pvram kernel module): the staging buffers are
+        slices of one VRAM buffer that the drives write into directly, and an install is
+        a device-to-device copy into the slot. Falls back to host staging on any error."""
+        from . import p2p
+
+        if not p2p.available():
+            logger.warning("DeepSeek V4.1 stream: VLLM_DS41_P2P=1 but /dev/p2pvram is missing "
+                           "(load p2pvram.ko); using host staging")
+            return
+        if int(os.environ.get("VLLM_DS41_SYNC_READ_MAX", "0")) > 0:
+            logger.warning("DeepSeek V4.1 stream: P2P does not cover the sync read path; "
+                           "using host staging")
+            return
+        try:
+            client = os.environ.get("VLLM_DS41_P2P_CLIENT") or p2p.nvme_bdf_of(files[0][0])
+            if not client:
+                raise RuntimeError(f"no NVMe device found for {files[0][0]}")
+            stride = (self.block + 4095) & ~4095
+            dev = self.device if isinstance(self.device, torch.device) else torch.device(self.device)
+            buf = p2p.P2PBuffer(dev, n_staging * stride, client)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("DeepSeek V4.1 stream: P2P setup failed (%s); using host staging", e)
+            return
+        st = _Staging.__new__(_Staging)
+        st.nbytes = self.block
+        st.free = list(range(n_staging))
+        st.bufs = [buf.tensor[i * stride: i * stride + self.block] for i in range(n_staging)]
+        st.views = []
+        st.pending = {}
+        st.pinned = True           # installs are async (device-to-device) copies
+        st.cv = threading.Condition()
+        self.p2p, self.p2p_stride, self.p2p_staging = buf, stride, st
 
     # ------------------------------------------------------------- reader side
     # A fetch is split into pieces (VLLM_DS41_READ_PIECES, default 8) read by
@@ -365,7 +471,15 @@ class StreamCache:
                 # drives at once and the slower drive never straggles.
                 fd = self.fds[self.pattern[(k + gi) % len(self.pattern)]]
                 off = gi * self.block + p0
-                if cread is not None:
+                if _FAKE_GBPS > 0:
+                    # what-if: no disk read and no host copy (as with NVMe->VRAM P2P);
+                    # the piece takes as long as it would at this total bandwidth.
+                    # The slot gets stale data: speed tests only.
+                    time.sleep(n * self.n_threads / (_FAKE_GBPS * 1e9))
+                elif self.p2p is not None:
+                    # the drive DMAs straight into this staging slot in VRAM
+                    self.p2p.read(fd, off, (n + 4095) & ~4095, f.buf * self.p2p_stride + p0)
+                elif cread is not None:
                     rc = cread(fd, off, n, bounce, self.staging.bufs[f.buf].data_ptr() + p0)
                     if rc != 0:
                         raise OSError(-rc, f"read failed at expert {f.key}")
@@ -971,6 +1085,7 @@ class StreamCache:
                     len(self.lru), 100.0 * s["hits"] / max(tot, 1), s["hits"], s["misses"],
                     s["pf_used"], s["pf_issued"], s["pf_dropped"], s["pf_hit"], s["pf_wasted"],
                     s["read_bytes"] / 2**30, s["wait_s"])
+        _malloc_trim("serving")
         if s.get("st_n"):
             n = s["st_n"]
             logger.info("expert step mode host ms per layer: housekeeping %.3f, kernel launch %.3f, "
