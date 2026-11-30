@@ -678,10 +678,14 @@ def _step_graph_prepare() -> None:
     cache.graph_prepare()
     from .offload import STEP_HOOKS
 
+    every = os.environ.get("VLLM_DS41_STEP_GRAPH_HOOKS", "first") == "all"
+
     def hook(table: str) -> None:
+        # "first": once per step (the first Engram table); "all": at every Engram lookup
+        # (layers 1 and 14), so miss records reach the reader about half a step sooner.
         if _STEP_GRAPH_STATE["hook_table"] is None:
             _STEP_GRAPH_STATE["hook_table"] = table  # the first Engram table of a step
-        if table == _STEP_GRAPH_STATE["hook_table"]:
+        if every or table == _STEP_GRAPH_STATE["hook_table"]:
             cache.graph_step()
 
     STEP_HOOKS.append(hook)
