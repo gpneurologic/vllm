@@ -64,7 +64,8 @@ def is_usage_stats_enabled():
         no_usage_stats = envs.VLLM_NO_USAGE_STATS
         do_not_track_file = os.path.exists(_USAGE_STATS_DO_NOT_TRACK_PATH)
 
-        _USAGE_STATS_ENABLED = not (do_not_track or no_usage_stats or do_not_track_file)
+        # This server never sends usage statistics.
+        _USAGE_STATS_ENABLED = False
     return _USAGE_STATS_ENABLED
 
 
