@@ -186,20 +186,43 @@ _ENGRAM_THREADS = int(os.environ.get("VLLM_DS41_ENGRAM_THREADS", "64"))
 _engram_pool = None
 
 
-def gather_rows(jobs: list) -> list:
+# VLLM_DS41_ENGRAM_PINNED=1: gather Engram rows into reused pinned host buffers instead of
+# fresh numpy arrays, so the host-to-device copy does not go through driver-allocated staging
+# memory (test: does that staging explain the system RAM the driver holds after prefill?).
+_ENGRAM_PINNED = os.environ.get("VLLM_DS41_ENGRAM_PINNED", "0") == "1"
+_pinned_bufs: dict = {}
+_pinned_log = [0]
+
+
+def _pinned_out(key, n: int, w: int, dtype) -> torch.Tensor:
+    b = _pinned_bufs.get(key)
+    if b is None or b.shape[0] < n or b.shape[1] != w:
+        cap = 1 << max(12, (n - 1).bit_length())
+        b = _pinned_bufs[key] = torch.empty((cap, w), dtype=dtype, pin_memory=True)
+        tot = sum(x.numel() * x.element_size() for x in _pinned_bufs.values())
+        if tot > 2 * _pinned_log[0]:
+            _pinned_log[0] = tot
+            logger.info("Engram pinned row buffers: %.1f MiB (rows %d x %d B)", tot / 2**20, cap, w)
+    return b[:n]
+
+
+def gather_rows(jobs: list, outs: list | None = None) -> list:
     """[(table [N, W], idx)] -> [table[idx]], all tables gathered at once by a
-    thread pool (np.take releases the GIL while it page-faults)."""
+    thread pool (np.take releases the GIL while it page-faults). `outs`: optional
+    numpy arrays to gather into."""
     global _engram_pool
-    if _ENGRAM_THREADS <= 1:
+    if _ENGRAM_THREADS <= 1 and outs is None:
         return [t[i] for t, i in jobs]
     if _engram_pool is None:
         from concurrent.futures import ThreadPoolExecutor
 
         _engram_pool = ThreadPoolExecutor(_ENGRAM_THREADS, thread_name_prefix="ds41-engram")
-    outs, parts = [], []
+    parts = []
     per = max(1, (sum(len(i) for _, i in jobs) + _ENGRAM_THREADS - 1) // _ENGRAM_THREADS)
-    for t, i in jobs:
-        o = np.empty((len(i), t.shape[1]), dtype=t.dtype)
+    given = outs
+    outs = []
+    for j, (t, i) in enumerate(jobs):
+        o = given[j] if given is not None else np.empty((len(i), t.shape[1]), dtype=t.dtype)
         outs.append(o)
         for a in range(0, len(i), per):
             parts.append((t, i[a:a + per], o[a:a + per]))
@@ -449,10 +472,17 @@ class DiskEngramEmbedding(nn.Module):
             # graph capture runs this once on dummy hashes (zero rows then);
             # real hashes are always in range
             flat = np.where(bad, 0, flat)
-        vals, sc = gather_rows([(self.files.table(self.wname), flat),
-                                (self.files.table(self.sname), flat)])
-        vals = torch.from_numpy(vals).to(rows.device)
-        sc = torch.from_numpy(sc).to(rows.device)
+        tw, ts = self.files.table(self.wname), self.files.table(self.sname)
+        if _ENGRAM_PINNED:
+            pv = _pinned_out((id(self), 0), len(flat), tw.shape[1], torch.uint8)
+            ps = _pinned_out((id(self), 1), len(flat), ts.shape[1], torch.uint8)
+            gather_rows([(tw, flat), (ts, flat)], [pv.numpy(), ps.numpy()])
+            vals = pv.to(rows.device)  # synchronous: the buffers are reused next call
+            sc = ps.to(rows.device)
+        else:
+            vals, sc = gather_rows([(tw, flat), (ts, flat)])
+            vals = torch.from_numpy(vals).to(rows.device)
+            sc = torch.from_numpy(sc).to(rows.device)
         v = vals.view(torch.float8_e4m3fn).float().unflatten(-1, (-1, self.block_size))
         v = (v * _e8m0(sc).unsqueeze(-1)).flatten(-2)
         if bad.any():

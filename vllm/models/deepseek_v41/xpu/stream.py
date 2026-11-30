@@ -19,7 +19,9 @@ Settings:
                             is global), total = slots * layers
                             (0 / unset: size from VLLM_DS41_STREAM_GB)
   VLLM_DS41_STREAM_GB       pool size in GiB per rank (default 16)
-  VLLM_DS41_READ_THREADS    reader threads (default 16)
+  VLLM_DS41_READ_THREADS    reader threads (default 8 with skip/step mode, else 16)
+  VLLM_DS41_P2P             1 (default): drives read straight into VRAM staging via the
+                            p2pvram module (host staging if it is not loaded); 0 = host
   VLLM_DS41_STAGING         pinned staging buffers (default 32, ~18.8 MB each)
   VLLM_DS41_STREAM_MIRRORS  comma list of "<folder>:<weight>" copies of the
                             expert file on other drives, e.g.
@@ -301,7 +303,7 @@ class StreamCache:
         self.step_twophase = os.environ.get("VLLM_DS41_STEP_TWOPHASE", "1") == "1"
         n_staging = int(os.environ.get("VLLM_DS41_STAGING", "32"))
         self.p2p = None
-        if os.environ.get("VLLM_DS41_P2P", "0") == "1":
+        if os.environ.get("VLLM_DS41_P2P", "1") == "1":
             self._setup_p2p(files, n_staging)
         self.staging = self.p2p_staging if self.p2p is not None else _Staging(n_staging, self.block)
         # Plain streaming waits on its reads and wants many threads (16: 17.7 vs 17.0 tok/s at 4);

@@ -318,12 +318,12 @@ class XpuOffloadMoE(nn.Module):
                 with prof.section("routed_moe"):
                     run_gguf_experts(x, idx, w, out, self.w13, self.w2, self.t13, self.t2,
                                      self.e_start, self.n_local, self.swiglu_limit)
-        elif x.shape[0] > 0 and expert_stream.enabled():
+        elif x.shape[0] > 0 and expert_stream.enabled() and "moe" not in _ABLATE:
             # Eager segment between graph segments (breakable graphs): host
             # side cache work and NVMe reads; writes into `out` in place. The
             # real-step check runs inside, at replay time.
             _stream_moe(x, idx, w, out, self)
-        elif x.shape[0] > 0 and real_step:
+        elif x.shape[0] > 0 and real_step and not expert_stream.enabled():
             local = (idx >= self.e_start) & (idx < self.e_start + self.n_local)
             experts = torch.unique(idx[local]).tolist()
             if experts:
@@ -510,8 +510,12 @@ class XpuOffloadMoE(nn.Module):
             ta = time.perf_counter()
             cache.step_layer()
             tb = time.perf_counter()
-            decode(x, idx, w, out, cache.pool, cache.slot_dev[self.layer_id], cache.lay,
-                   self.swiglu_limit)
+            if _DEC_GRAPH:
+                _decode_graphed(decode, self.layer_id, x, idx, w, out, cache.pool,
+                                cache.slot_dev[self.layer_id], cache.lay, self.swiglu_limit)
+            else:
+                decode(x, idx, w, out, cache.pool, cache.slot_dev[self.layer_id], cache.lay,
+                       self.swiglu_limit)
             tc = time.perf_counter()
             cache.step_record(self.layer_id, idx, w, self.e_start, self.n_local)
             st = cache.stats
@@ -573,6 +577,59 @@ class XpuOffloadMoE(nn.Module):
             # columns: routing wait, ensure + top-up, launch, 0
             cache.note_timing(x.shape[0], t2 - t1, time.perf_counter() - t2, t1 - t0, 0.0,
                               self.layer_id, len(miss))
+
+
+# VLLM_DS41_DECODE_GRAPH=1: in step mode the per-layer expert kernels (q8_1 quantize, SYCL
+# MoE GEMV, fused Triton down projection) read only device state (the slot table), so each
+# (layer, batch shape) is captured once as a small XPU graph and replayed: one submit instead
+# of ~0.2 ms of Python launches per layer. The eager segment's tensors live in the breakable
+# graph's static pool, so their addresses are the cache key. VLLM_DS41_DECODE_GRAPH_CHECK=N:
+# for the first N replays also run the eager kernels on a copy and log the largest difference.
+_DEC_GRAPH = os.environ.get("VLLM_DS41_DECODE_GRAPH", "0") == "1"
+_DEC_CHECK = [int(os.environ.get("VLLM_DS41_DECODE_GRAPH_CHECK", "0") or 0), 0, 0.0, 0]
+_DEC_G: dict = {}
+_DEC_POOL: list = []
+
+
+def _decode_graphed(decode, layer_id, x, idx, w, out, pool, slot_row, lay, limit) -> None:
+    key = (layer_id, tuple(x.shape), tuple(idx.shape), x.data_ptr(), idx.data_ptr(),
+           w.data_ptr(), out.data_ptr(), slot_row.data_ptr(), pool.data_ptr())
+    ent = _DEC_G.get(key)
+    if not isinstance(ent, torch.xpu.XPUGraph):
+        n = (ent or 0) + 1
+        if n <= 2:  # eager warm-up: Triton compile, lazily built tables
+            _DEC_G[key] = n
+            decode(x, idx, w, out, pool, slot_row, lay, limit)
+            return
+        if not _DEC_POOL:
+            _DEC_POOL.append(torch.xpu.graph_pool_handle())
+        g = torch.xpu.XPUGraph()
+        try:
+            with torch.xpu.graph(g, pool=_DEC_POOL[0]):
+                decode(x, idx, w, out, pool, slot_row, lay, limit)
+        except Exception as e:  # noqa: BLE001
+            logger.warning("DeepSeek V4.1 decode graph capture failed for layer %d (%s); "
+                           "eager from now on", layer_id, e)
+            _DEC_G[key] = -10**9
+            decode(x, idx, w, out, pool, slot_row, lay, limit)
+            return
+        _DEC_G[key] = ent = g
+        if len(_DEC_G) % 40 == 0:
+            logger.info("DeepSeek V4.1 decode graphs: %d captured", len(_DEC_G))
+    chk = _DEC_CHECK
+    if chk[1] < chk[0]:
+        ref = out.clone()
+        ent.replay()
+        decode(x, idx, w, ref, pool, slot_row, lay, limit)
+        d = (out - ref).abs().max().item()
+        chk[1] += 1
+        chk[2] = max(chk[2], d)
+        chk[3] += int(d > 1e-3 * max(1.0, ref.abs().max().item()))
+        if chk[1] % 200 == 0 or chk[1] == chk[0]:
+            logger.info("decode graph check: %d replays, max |graph - eager| %.3g, %d over "
+                        "tolerance", chk[1], chk[2], chk[3])
+        return
+    ent.replay()
 
 
 @eager_break_during_capture
