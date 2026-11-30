@@ -183,6 +183,9 @@ class CheckpointFiles:
 # row is a page fault (an NVMe read). One thread waits on each in turn
 # (~0.2-0.3 ms each on the Gen4 drive); a pool overlaps them.
 _ENGRAM_THREADS = int(os.environ.get("VLLM_DS41_ENGRAM_THREADS", "64"))
+# Callables run at the start of each real Engram lookup (an eager segment that every forward
+# passes through, also when the rest of the step is a graph replay), with the table name.
+STEP_HOOKS: list = []
 _engram_pool = None
 
 
@@ -457,6 +460,8 @@ class DiskEngramEmbedding(nn.Module):
         if BreakableCUDAGraphCapture.current() is not None:
             rows.zero_()  # graph capture: hash ids are garbage, real reads at replay
             return
+        for hook in STEP_HOOKS:  # once-per-step host work of other modules (model.py)
+            hook(self.wname)
         local = hash_ids[:, self.head_start : self.head_end]
         n, c = local.shape
         if n == 0:

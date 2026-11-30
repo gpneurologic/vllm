@@ -319,10 +319,16 @@ class XpuOffloadMoE(nn.Module):
                     run_gguf_experts(x, idx, w, out, self.w13, self.w2, self.t13, self.t2,
                                      self.e_start, self.n_local, self.swiglu_limit)
         elif x.shape[0] > 0 and expert_stream.enabled() and "moe" not in _ABLATE:
-            # Eager segment between graph segments (breakable graphs): host
-            # side cache work and NVMe reads; writes into `out` in place. The
-            # real-step check runs inside, at replay time.
-            _stream_moe(x, idx, w, out, self)
+            if (_STEP_GRAPH and x.shape[0] <= _STREAM_GEMV_MAX_T
+                    and _capturing_graph()):
+                # VLLM_DS41_STEP_GRAPH: device-only step-mode MoE captured into the
+                # decode graph (no eager break); host work once per step (graph_step).
+                self._forward_step_graph(x, idx, w, out)
+            else:
+                # Eager segment between graph segments (breakable graphs): host
+                # side cache work and NVMe reads; writes into `out` in place. The
+                # real-step check runs inside, at replay time.
+                _stream_moe(x, idx, w, out, self)
         elif x.shape[0] > 0 and real_step and not expert_stream.enabled():
             local = (idx >= self.e_start) & (idx < self.e_start + self.n_local)
             experts = torch.unique(idx[local]).tolist()
@@ -490,6 +496,14 @@ class XpuOffloadMoE(nn.Module):
             logger.info("async check: %d calls (%d with misses), max rel diff %.2e, %d over 1e-2",
                         st["n"], st["miss"], st["max"], st["bad"])
 
+    def _forward_step_graph(self, x, idx, w, out) -> None:
+        cache = expert_stream.StreamCache.get(x.device, self.n_layers)
+        from .gguf_stream_moe import moe_decode_gguf as decode
+
+        decode(x, idx, w, out, cache.pool, cache.slot_dev[self.layer_id], cache.lay,
+               self.swiglu_limit)
+        cache.graph_record(self.layer_id, idx, w, self.e_start, self.n_local)
+
     def _forward_stream_async(self, x, idx, w, out, tm, t0) -> None:
         """Decode without waiting for the routing first: launch the expert
         kernels on the device slot table (experts not resident read slot -1 and
@@ -630,6 +644,61 @@ def _decode_graphed(decode, layer_id, x, idx, w, out, pool, slot_row, lay, limit
                         "tolerance", chk[1], chk[2], chk[3])
         return
     ent.replay()
+
+
+# VLLM_DS41_STEP_GRAPH=1 (step mode, GGUF-format stream): the per-layer step-mode MoE work
+# that only touches the device (expert kernels on the slot table, miss recorder) is captured
+# into the decode graphs instead of being an eager break; the host side (records, installs,
+# quarantine) runs once per step from the first Engram lookup. The stream cache and the
+# kernel lookup tables are made before graph capture. Batches up to the capture size that
+# contain prefill tokens also take this path (misses skipped), unlike the eager step mode.
+_STEP_GRAPH = os.environ.get("VLLM_DS41_STEP_GRAPH", "0") == "1"
+_STEP_GRAPH_STATE: dict = {"ready": False, "hook_table": None}
+
+
+def _capturing_graph() -> bool:
+    from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphCapture
+
+    return BreakableCUDAGraphCapture.current() is not None
+
+
+def _step_graph_prepare() -> None:
+    if _STEP_GRAPH_STATE["ready"] or not _STREAM_MOES or not expert_stream.enabled():
+        return
+    moe = next(iter(_STREAM_MOES.values()))
+    dev = moe.gate.weight.device
+    cache = expert_stream.StreamCache.get(dev, moe.n_layers)
+    if not cache.step_mode or not cache.lay.get("format", "").startswith("ds41-gguf"):
+        logger.warning("VLLM_DS41_STEP_GRAPH needs step mode and the GGUF-format stream; off")
+        globals()["_STEP_GRAPH"] = False
+        return
+    from .gguf_stream_moe import _tables
+
+    _tables(dev, cache.lay["qtypes"]["w2"])
+    cache.graph_prepare()
+    from .offload import STEP_HOOKS
+
+    def hook(table: str) -> None:
+        if _STEP_GRAPH_STATE["hook_table"] is None:
+            _STEP_GRAPH_STATE["hook_table"] = table  # the first Engram table of a step
+        if table == _STEP_GRAPH_STATE["hook_table"]:
+            cache.graph_step()
+
+    STEP_HOOKS.append(hook)
+    _STEP_GRAPH_STATE["ready"] = True
+    logger.info("DeepSeek V4.1: step-mode MoE inside the decode graphs (VLLM_DS41_STEP_GRAPH)")
+
+
+if _STEP_GRAPH:
+    from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphCapture as _BCC
+
+    _bcc_enter = _BCC.__enter__
+
+    def _bcc_enter_prepared(self):
+        _step_graph_prepare()  # allocations before the capture starts
+        return _bcc_enter(self)
+
+    _BCC.__enter__ = _bcc_enter_prepared
 
 
 @eager_break_during_capture

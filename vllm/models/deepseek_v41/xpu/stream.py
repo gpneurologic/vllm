@@ -923,6 +923,63 @@ class StreamCache:
             return True
         return False
 
+    # ---- VLLM_DS41_STEP_GRAPH: the per-layer part runs inside the decode graph ----
+    def graph_prepare(self) -> None:
+        """Buffers the in-graph recorder writes to (made before graph capture)."""
+        if getattr(self, "_grec_dev", None) is not None:
+            return
+        self._grec_dev = torch.zeros(self.L, 2 * self.E, dtype=torch.float32, device=self.device)
+        self._grec_host = torch.zeros(self.L, 2 * self.E, dtype=torch.float32, pin_memory=True)
+        self._grec_rows: dict = {}
+        self._grec_ev = None
+        self._grec_steps = 0
+
+    def graph_record(self, layer: int, idx, w, lo: int, nl: int) -> None:
+        """Device only (captured): this layer's miss records into its row."""
+        from .step_miss import record_misses
+
+        d = self._grec_dev[layer, : 2 * nl]
+        d.zero_()
+        record_misses(idx, w, self.slot_dev[layer], lo, nl, d, self._owner, layer * self.E,
+                      self._bad)
+        self._grec_rows[layer] = (lo, nl)
+
+    def graph_step(self) -> None:
+        """Once per step on the host (from the Engram lookup): take the records of the
+        previous copy if it landed, start the next copy, then the usual housekeeping
+        (installs, quarantine, retries). Never waits for the GPU."""
+        if getattr(self, "_grec_dev", None) is None:
+            return
+        ev = self._grec_ev
+        if ev is not None and ev.query():
+            self._grec_ev = ev = None
+            h = self._grec_host
+            st = self.stats
+            for layer, (lo, nl) in self._grec_rows.items():
+                used = torch.nonzero(h[layer, nl: 2 * nl] > 0).flatten()
+                if used.numel() == 0:
+                    continue
+                shares = h[layer, : nl][used].tolist()
+                for i, share in zip(used.tolist(), shares):
+                    key = (layer, lo + i)
+                    if key in self.lru:
+                        self.lru.move_to_end(key)
+                        st["hits"] += 1
+                        continue
+                    st["skipped"] = st.get("skipped", 0) + 1
+                    st["misses"] += 1
+                    if self.step_noinstall or key in self.inflight or key in self._landing_keys:
+                        continue
+                    heavy = share >= self.step_heavy
+                    st["skip_heavy"] = st.get("skip_heavy", 0) + heavy
+                    self._bg_submit(key, 0 if heavy else 1)
+        if ev is None and self._grec_rows:
+            self._grec_host.copy_(self._grec_dev, non_blocking=True)
+            self._grec_ev = torch.xpu.Event()
+            self._grec_ev.record()
+        self._grec_steps += 1
+        self.step_layer()
+
     def step_layer(self) -> None:
         """Host work at the start of a step-mode MoE layer; never waits for the GPU."""
         self._st_calls += 1
