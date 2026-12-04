@@ -87,6 +87,13 @@ _AR_BF16_MIN_T = int(os.environ.get("VLLM_DS41_AR_BF16_MIN_T", "64"))
 # Streamed experts (VLLM_DS41_STREAM_DIR): steps of at most this many tokens use
 # the batched FP4 decode kernel; longer steps run expert by expert.
 _STREAM_GEMV_MAX_T = int(os.environ.get("VLLM_DS41_STREAM_GEMV_MAX_T", "16"))
+# VLLM_DS41_PREFILL_BYPASS (stream.py) applies to prefill steps of at least this many tokens.
+# Shorter prompts install their misses as before: they need fewer experts than the cache holds,
+# and those are the ones the decode that follows is likely to use. From ~100 tokens a prompt
+# needs more of a card's experts than its cache holds. (2026-12-04: bypassing ~5k-token prompts
+# cut the decode skips after them 11.0k -> 8.0k; for ~40-token prompts the difference measured
+# was within run-to-run noise, ~20%.)
+_BYPASS_MIN_T = int(os.environ.get("VLLM_DS41_PREFILL_BYPASS_MIN_T", "128"))
 # Same-token lookahead for streamed experts: at layer l, layers l+1..l+N
 # route the current MoE input and their predicted (not resident) experts are
 # queued as low-priority reads, so they overlap this layer's wait and compute.
@@ -468,15 +475,16 @@ class XpuOffloadMoE(nn.Module):
             rows = torch.div(sel, k, rounding_mode="floor")
             xs, ws = x[rows], wf[sel].unsqueeze(1)
             if gguf:
-                y = run_expert_gguf(xs, cache.pool, cache.lru[(self.layer_id, e)], cache.lay,
-                                    self.swiglu_limit, ws)
+                src, si = cache.src(self.layer_id, e)  # a slot, or a bypassed miss's buffer
+                y = run_expert_gguf(xs, src, si, cache.lay, self.swiglu_limit, ws)
             else:
                 y = run_expert(xs, cache.parts(self.layer_id, e), self.swiglu_limit, ws)
             out.index_add_(0, rows, y)
 
-        for e in cache.ensure_iter(self.layer_id, experts):
+        # bypass: long-prefill misses run from their staging buffers (VLLM_DS41_PREFILL_BYPASS)
+        for e in cache.ensure_iter(self.layer_id, experts, bypass=x.shape[0] >= _BYPASS_MIN_T):
             run(e)
-        for e in experts:  # all resident now; none may be skipped
+        for e in experts:  # all resident or already run now; none may be skipped
             run(e)
 
     def _check_async(self, x, idx, w, out, before, cache, decode, had_miss) -> None:

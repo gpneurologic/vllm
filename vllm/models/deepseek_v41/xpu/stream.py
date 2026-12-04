@@ -306,6 +306,19 @@ class StreamCache:
         if os.environ.get("VLLM_DS41_P2P", "1") == "1":
             self._setup_p2p(files, n_staging)
         self.staging = self.p2p_staging if self.p2p is not None else _Staging(n_staging, self.block)
+        # VLLM_DS41_PREFILL_BYPASS=1 (P2P only): a long prefill step's misses run straight from
+        # their VRAM staging buffer and are never installed in the cache. A 5k-token prompt
+        # needs ~121 of a card's 128 experts in every layer, more than the cache holds, so
+        # installing them evicted the cached experts of the layers still ahead (only ~12 of
+        # 56 per layer still hit; 2026-12-04) and left the decode that follows a cache holding
+        # just the last layers. Applies when a layer misses at least
+        # VLLM_DS41_PREFILL_BYPASS_MIN experts (default 8; smaller steps install as before).
+        self.bypass = (os.environ.get("VLLM_DS41_PREFILL_BYPASS", "0") == "1"
+                       and self.p2p is not None)
+        self.bypass_min = int(os.environ.get("VLLM_DS41_PREFILL_BYPASS_MIN", "8"))
+        self._byp: dict = {}   # (layer, e) -> staging buffer of a landed bypassed miss
+        if os.environ.get("VLLM_DS41_PREFILL_BYPASS", "0") == "1" and self.p2p is None:
+            logger.warning("DeepSeek V4.1 stream: VLLM_DS41_PREFILL_BYPASS needs P2P; off")
         # Plain streaming waits on its reads and wants many threads (16: 17.7 vs 17.0 tok/s at 4);
         # skip/step modes read in the background, where fewer threads mean less CPU contention
         # on the 8 cores (full skip 24.3 -> 26.4 tok/s at 4). With background reads in 2 pieces,
@@ -415,7 +428,7 @@ class StreamCache:
     # thread); ensure() never has more fetches in flight than buffers.
     class _Fetch:
         __slots__ = ("key", "prio", "round", "done", "buf", "err", "started", "cancel", "left",
-                     "installed", "t0", "t_start", "t_done", "bg", "pcs")
+                     "installed", "t0", "t_start", "t_done", "bg", "pcs", "byp")
 
         def __init__(self, key, prio, rnd, n):
             self.key, self.prio, self.round = key, prio, rnd
@@ -430,6 +443,7 @@ class StreamCache:
             self.t_start = self.t_done = 0.0
             self.bg = False
             self.pcs = None
+            self.byp = False
 
     def _submit(self, key, prio: int, bg: bool = False):
         pcs = self.bg_pieces if bg else self.pieces
@@ -568,11 +582,13 @@ class StreamCache:
             pass
         return self.slot_dev[layer]
 
-    def ensure_iter(self, layer: int, experts: list[int]):
+    def ensure_iter(self, layer: int, experts: list[int], bypass: bool = False):
         """As ensure(), but yields each expert id as soon as it is resident:
         hits at once (after the misses' reads are queued), misses in landing
         order. Before using a yielded miss, the consumer's stream must wait on
-        copy_stream (wait_copies)."""
+        copy_stream (wait_copies). With bypass=True (prefill; see self.bypass) a
+        miss may instead be yielded from its staging buffer: the consumer finds it
+        with src() and must queue its kernels before resuming the iterator."""
         t0 = time.time()
         keys = [(layer, e) for e in experts]
         protect = set(keys)
@@ -597,6 +613,7 @@ class StreamCache:
                 given.add(k[1])
             need = []
             torch.xpu.current_stream(self.device).wait_stream(self.copy_stream)
+        byp = bypass and self.bypass and len(need) >= self.bypass_min
         if need:
             # At most `cap` fetches in flight (each holds a staging buffer):
             # long prefill steps miss up to ~128 experts per layer.
@@ -624,6 +641,7 @@ class StreamCache:
                     else:
                         self.stats["misses"] += 1
                         f = self._submit(k, 0)
+                        f.byp = byp
                     pending.append(f)
                 if hits:  # reads are queued: hand out the resident ones meanwhile
                     t1 = time.time()
@@ -638,13 +656,22 @@ class StreamCache:
                     (done_now if f.done.is_set() else rest).append(f)
                 landed = []
                 for f in done_now:
+                    if f.byp:
+                        self._land_bypass(f)
+                        if f.key[1] not in given:
+                            given.add(f.key[1])
+                            landed.append(f.key[1])
+                        continue
                     self._install(f, protect)
                     if f.key in self.lru and f.key[1] not in given:
                         given.add(f.key[1])
                         landed.append(f.key[1])
                 if landed:
                     t1 = time.time()
-                    yield from landed
+                    for e in landed:
+                        yield e
+                        # the consumer has queued its kernels: a bypassed buffer can go
+                        self._release_bypass((layer, e))
                     t0 += time.time() - t1
                 elif len(rest) == len(pending):
                     self._flush_prefetched(protect)
@@ -654,6 +681,8 @@ class StreamCache:
                 pending = rest
             torch.xpu.current_stream(self.device).wait_stream(self.copy_stream)
         yield from hits
+        for key in [k for k in self._byp if k[0] == layer]:  # not resumed after a yield
+            self._release_bypass(key)
         self._flush_prefetched(protect)
         if layer in self._dirty:
             self._row_to_dev(self.slot_dev[layer], self.slot_cpu[layer])
@@ -1127,10 +1156,39 @@ class StreamCache:
                         1e3 * (tm[2] - tm[7]) / nh, ",".join(map(str, self._tm_layer)))
             self._tm = None
 
+    def src(self, layer: int, e: int):
+        """(rows, index) holding expert e of `layer`: its cache slot, or for a bypassed
+        prefill miss its VRAM staging buffer (valid until the consumer resumes ensure_iter)."""
+        b = self._byp.get((layer, e))
+        if b is not None:
+            return self.staging.bufs, b
+        return self.pool, self.lru[(layer, e)]
+
+    def _land_bypass(self, f) -> None:
+        """A bypassed miss has landed: keep its staging buffer for the consumer."""
+        if self.inflight.get(f.key) is f:
+            del self.inflight[f.key]
+        f.installed = True
+        if f.err is not None:
+            raise f.err
+        self._byp[f.key] = f.buf
+        self.stats["read_bytes"] += self.block
+        self.stats["bypassed"] = self.stats.get("bypassed", 0) + 1
+
+    def _release_bypass(self, key) -> None:
+        """The consumer has queued its kernels on expert `key`: free the staging buffer
+        once they have run."""
+        b = self._byp.pop(key, None)
+        if b is not None:
+            ev = torch.xpu.Event()
+            ev.record(torch.xpu.current_stream(self.device))
+            self.staging.release_after(b, ev)
+
     def parts(self, layer: int, e: int):
         from .fp4_moe import expert_parts
 
-        return expert_parts(self.pool, self.lru[(layer, e)], self.lay)
+        pool, i = self.src(layer, e)
+        return expert_parts(pool, i, self.lay)
 
     def _maybe_log(self) -> None:
         if time.time() - self._last_log < 30:
@@ -1140,10 +1198,10 @@ class StreamCache:
         tot = s["hits"] + s["misses"] + s["pf_used"]
         logger.info("expert stream: %d resident, hit %.1f%% (%d hits, %d misses, %d from "
                     "prefetch; %d prefetches, %d dropped, %d landed+used, %d evicted unused), "
-                    "%.1f GiB read, wait %.1f s",
+                    "%.1f GiB read, wait %.1f s, %d prefill misses bypassed",
                     len(self.lru), 100.0 * s["hits"] / max(tot, 1), s["hits"], s["misses"],
                     s["pf_used"], s["pf_issued"], s["pf_dropped"], s["pf_hit"], s["pf_wasted"],
-                    s["read_bytes"] / 2**30, s["wait_s"])
+                    s["read_bytes"] / 2**30, s["wait_s"], s.get("bypassed", 0))
         _malloc_trim("serving")
         if s.get("st_n"):
             n = s["st_n"]
