@@ -196,17 +196,23 @@ _sycl_cache: dict = {}
 # rows per program of the fused w2 kernel (0: old swiglu + split-K path)
 _FUSED_W2 = int(__import__("os").environ.get("VLLM_DS41_FUSED_W2", "8"))
 _FUSED_W2_WARPS = int(__import__("os").environ.get("VLLM_DS41_FUSED_W2_WARPS", "2"))
+# VLLM_DS41_SYCL_W2=1: the down projection (w2) as the GGUF model runs it: SwiGLU, q8_1
+# activations, the SYCL GEMV (Q2_K needs a library that exports ds41_iq_mmvq_has_q2k), and a
+# weighted combine, instead of the fused Triton kernel on fp32 activations.
+_SYCL_W2 = __import__("os").environ.get("VLLM_DS41_SYCL_W2", "0") == "1"
 
 
 def _sycl_ok(qtype: int) -> bool:
-    """SYCL kernels exist for IQ1_M / IQ2_XXS / IQ2_XS (not Q2_K)."""
-    if qtype not in (16, 17, 29) or not _SYCL:
+    """SYCL kernels exist for IQ1_M / IQ2_XXS / IQ2_XS, and for Q2_K in libraries that
+    export ds41_iq_mmvq_has_q2k."""
+    if qtype not in (10, 16, 17, 29) or not _SYCL:
         return False
     if "ok" not in _sycl_cache:
         from . import iq_mmvq as iq
 
         _sycl_cache["ok"] = iq.available()
-    return _sycl_cache["ok"]
+        _sycl_cache["q2k"] = _sycl_cache["ok"] and hasattr(iq.lib(), "ds41_iq_mmvq_has_q2k")
+    return _sycl_cache["q2k"] if qtype == 10 else _sycl_cache["ok"]
 
 
 def moe_decode_gguf(x, idx, w, out, pool, slot_row, lay, limit):
@@ -233,6 +239,25 @@ def moe_decode_gguf(x, idx, w, out, pool, slot_row, lay, limit):
     else:
         h = gemv_slots(x.contiguous(), pool, sidx, 2 * I, H, o["w13_weight"], rb["w13"],
                        qt["w13"], k)
+    if (_SYCL_W2 and _sycl_ok(qt["w2"]) and _sycl_ok(qt["w13"]) and out.dtype == torch.float32
+            and out.is_contiguous()):
+        from . import iq_mmvq as iq
+        from .gguf_moe_decode import _combine_kernel, _swiglu_kernel
+
+        n = pool.shape[0]
+        w2v = pool.as_strided((n, H, rb["w2"]), (pool.stride(0), rb["w2"], 1),
+                              pool.storage_offset() + o["w2_weight"])
+        a = torch.empty(P, I, dtype=torch.float32, device=x.device)
+        _swiglu_kernel[(P, triton.cdiv(I, 1024))](h, a, I, float(limit or 0.0),
+                                                  HAS_LIMIT=bool(limit), BLOCK=1024)
+        aq = iq.quantize_q8_1(a)
+        if _ROWS and iq.has_rows():
+            y = iq.moe_mmvq2(aq, I, w2v, qt["w2"], sidx, 0, n, 1, _ROWS)
+        else:
+            y = iq.moe_mmvq(aq, I, w2v, qt["w2"], sidx, 0, n, 1)
+        _combine_kernel[(T, triton.cdiv(H, 1024))](y, w.contiguous(), out, H, K_TOP=k,
+                                                   KP=triton.next_power_of_2(k), BLOCK=1024)
+        return
     if _FUSED_W2 and out.dtype == torch.float32 and out.is_contiguous():
         g64, sg = _tables(x.device, qt["w2"])
         _w2_fused_kernel[(T, triton.cdiv(H, _FUSED_W2))](
@@ -265,3 +290,40 @@ def run_expert_gguf(x, pool, slot: int, lay, limit: float, weights) -> torch.Ten
         gate = gate.clamp(max=limit)
     a = (torch.nn.functional.silu(gate) * up * weights).to(x.dtype)
     return (a @ w2.t()).float()
+
+
+# VLLM_DS41_PF_FUSED=1: prefill runs each expert in 6 launches instead of ~15 (the prefill was
+# host-bound: a 6144-token chunk took 3.85 s wall for 1.08 s of GPU kernels, 2026-12-04).
+_PF_SCRATCH: dict = {}
+
+
+def pf_fused_ok() -> bool:
+    from . import iq_mmvq as iq
+
+    return iq.has_prefill()
+
+
+def run_expert_gguf_fused(x, src, slot: int, lay, limit: float, weights, rows, out) -> None:
+    """out.index_add_(0, rows, run_expert_gguf(x, src, slot, lay, limit, weights)) as: one
+    dequant call for w13 and w2 into reused bf16 buffers (SYCL), x @ w13^T, one kernel for
+    clamp / silu / product / routing weight, a @ w2^T, one scatter-add into out (fp32).
+    x [n, H] bf16; weights [n, 1] fp32; rows int64 [n], distinct."""
+    from . import iq_mmvq as iq
+
+    H, I = lay["hidden"], lay["inter"]
+    o, qt, rb = lay["offsets"], lay["qtypes"], lay["row_bytes"]
+    dev = x.device
+    sc = _PF_SCRATCH.get(dev)
+    if sc is None:
+        sc = _PF_SCRATCH[dev] = (torch.empty(2 * I, H, dtype=torch.bfloat16, device=dev),
+                                 torch.empty(H, I, dtype=torch.bfloat16, device=dev))
+    w13, w2 = sc
+    base = src[slot].data_ptr()
+    q = iq._queue(x)
+    iq.dequant2_bf16(q, base + o["w13_weight"], qt["w13"], 2 * I, H, rb["w13"], w13,
+                     base + o["w2_weight"], qt["w2"], H, I, rb["w2"], w2)
+    h = torch.mm(x, w13.t())
+    a = torch.empty(x.shape[0], I, dtype=torch.bfloat16, device=dev)
+    iq.swiglu_scale_bf16(q, h, weights, limit, a)
+    y = torch.mm(a, w2.t())
+    iq.scatter_add_rows(q, y, rows, out)

@@ -441,7 +441,15 @@ class GgufEngramEmbedding(nn.Module):
             rows[:, c:].zero_()
         if c == 0:
             return
+        from .offload import _ENGRAM_TIMING, _et_note
+        if _ENGRAM_TIMING:
+            import resource
+            import time
+            t0 = time.perf_counter()
         flat = local.reshape(-1).cpu().numpy().astype(np.int64)
+        if _ENGRAM_TIMING:
+            t1 = time.perf_counter()
+            f0 = resource.getrusage(resource.RUSAGE_SELF).ru_majflt
         bad = (flat < 0) | (flat >= self.n_rows)
         if bad.any():
             # graph capture runs this once on dummy hashes; real hashes are
@@ -452,8 +460,14 @@ class GgufEngramEmbedding(nn.Module):
                                int(bad.sum()))
                 self._warned = True
             flat = np.where(bad, 0, flat)
-        raw = torch.from_numpy(_engram_gather(self._rows(), flat + self.base)).to(rows.device)
+        g = _engram_gather(self._rows(), flat + self.base)
+        if _ENGRAM_TIMING:
+            t2 = time.perf_counter()
+            f1 = resource.getrusage(resource.RUSAGE_SELF).ru_majflt
+        raw = torch.from_numpy(g).to(rows.device)
         v = dequant_iq4_nl(raw, self.dim)
         if bad.any():
             v[torch.from_numpy(bad).to(v.device)] = 0
         rows[:, :c].copy_(v.view(n, c, self.dim).to(rows.dtype))
+        if _ENGRAM_TIMING:
+            _et_note("gguf:" + self.tname, len(flat), t0, t1, t2, time.perf_counter(), f1 - f0)

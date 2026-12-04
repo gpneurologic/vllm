@@ -375,12 +375,31 @@ class StreamCache:
         # VLLM_DS41_C_READER=1: each piece is read and copied by one C call (no GIL
         # between the read returning and the copy; see _C_READER_SRC).
         self._cread = _build_c_reader() if os.environ.get("VLLM_DS41_C_READER") == "1" else None
-        for _ in range(self.n_threads):
-            threading.Thread(target=self._reader, daemon=True).start()
+        # VLLM_DS41_NATIVE_READER=1: the reader threads are C threads (native_reader.py) that
+        # never take the GIL; one Python thread reports finished fetches.
+        self._nr = None
+        self._nr_map: dict = {}  # native handle -> fetch not finished yet
+        if os.environ.get("VLLM_DS41_NATIVE_READER", "0") == "1":
+            if _FAKE_GBPS > 0:
+                logger.warning("DeepSeek V4.1 stream: native reader ignored with fake reads")
+            else:
+                try:
+                    from .native_reader import NativeReader
+                    self._nr = NativeReader(self.n_threads, self.p2p,
+                                            max(self.piece, self.bg_piece))
+                except Exception as ex:  # noqa: BLE001
+                    logger.warning("DeepSeek V4.1 stream: native reader unavailable (%s); "
+                                   "using Python reader threads", ex)
+        if self._nr is not None:
+            threading.Thread(target=self._nr_completions, daemon=True).start()
+        else:
+            for _ in range(self.n_threads):
+                threading.Thread(target=self._reader, daemon=True).start()
         logger.info("DeepSeek V4.1 expert streaming: %s, %d slots (%.1f per layer, %.1f GiB) "
-                    "on %s, %d reader threads, %d %s staging buffers", ",".join(
+                    "on %s, %d %sreader threads, %d %s staging buffers", ",".join(
                         f"{p}x{wt}" for p, wt in files), n_slots,
                     n_slots / n_layers, n_slots * self.raw / 2**30, device, self.n_threads,
+                    "native " if self._nr is not None else "",
                     len(self.staging.bufs), "pinned" if self.staging.pinned else "pageable")
         _malloc_trim("stream init")
 
@@ -428,7 +447,7 @@ class StreamCache:
     # thread); ensure() never has more fetches in flight than buffers.
     class _Fetch:
         __slots__ = ("key", "prio", "round", "done", "buf", "err", "started", "cancel", "left",
-                     "installed", "t0", "t_start", "t_done", "bg", "pcs", "byp")
+                     "installed", "t0", "t_start", "t_done", "bg", "pcs", "byp", "h")
 
         def __init__(self, key, prio, rnd, n):
             self.key, self.prio, self.round = key, prio, rnd
@@ -444,6 +463,7 @@ class StreamCache:
             self.bg = False
             self.pcs = None
             self.byp = False
+            self.h = 0              # native reader handle
 
     def _submit(self, key, prio: int, bg: bool = False):
         pcs = self.bg_pieces if bg else self.pieces
@@ -451,6 +471,23 @@ class StreamCache:
         f.pcs = pcs
         f.bg = bg
         f.buf = self.staging.get()
+        if self._nr is not None:
+            gi = key[0] * self.E + key[1]
+            fds, offs, lens, dsts = [], [], [], []
+            for k, (p0, n) in enumerate(pcs):  # same striping as _reader
+                fds.append(self.fds[self.pattern[(k + gi) % len(self.pattern)]])
+                offs.append(gi * self.block + p0)
+                if self.p2p is not None:
+                    lens.append((n + 4095) & ~4095)
+                    dsts.append(f.buf * self.p2p_stride + p0)
+                else:
+                    lens.append(n)
+                    dsts.append(self.staging.bufs[f.buf].data_ptr() + p0)
+            with self.qlock:  # _nr_completions looks fetches up under qlock
+                f.h = self._nr.submit(prio, fds, offs, lens, dsts)
+                self._nr_map[f.h] = f
+            self.inflight[key] = f
+            return f
         with self.qlock:
             for k in range(len(pcs)):
                 self.seq += 1
@@ -458,6 +495,43 @@ class StreamCache:
             self.qlock.notify_all()
         self.inflight[key] = f
         return f
+
+    def _queued(self) -> list:
+        """Fetches not finished yet that may still be cancellable (caller holds qlock)."""
+        if self._nr is not None:
+            return list(self._nr_map.values())
+        return list({id(f): f for _, _, f, _ in self.q}.values())
+
+    def _cancel_unstarted(self, f) -> bool:
+        """Cancel f if none of its pieces has started (caller holds qlock)."""
+        if f.cancel or f.started:
+            return False
+        if self._nr is None:
+            f.cancel = True
+            return True
+        if not self._nr.cancel(f.h):
+            return False
+        f.cancel = True
+        self._nr_map.pop(f.h, None)
+        f.done.set()  # no completion will come; its buffer is free (no read was issued)
+        return True
+
+    def _nr_completions(self) -> None:
+        """Native reader: hand finished fetches to Python (their events, done_cv)."""
+        while True:
+            done = self._nr.wait()
+            for h, err, ts, td in done:
+                with self.qlock:
+                    f = self._nr_map.pop(h, None)
+                if f is None:
+                    continue
+                f.started = True
+                f.t_start, f.t_done = ts, td
+                if err:
+                    f.err = OSError(err, f"read failed at expert {f.key}: {os.strerror(err)}")
+                f.done.set()
+            with self.done_cv:
+                self.done_cv.notify_all()
 
     def _reader(self) -> None:
         mm = mmap.mmap(-1, max(self.piece, self.bg_piece))
@@ -582,13 +656,16 @@ class StreamCache:
             pass
         return self.slot_dev[layer]
 
-    def ensure_iter(self, layer: int, experts: list[int], bypass: bool = False):
+    def ensure_iter(self, layer: int, experts: list[int], bypass: bool = False,
+                    batched: bool = False):
         """As ensure(), but yields each expert id as soon as it is resident:
         hits at once (after the misses' reads are queued), misses in landing
         order. Before using a yielded miss, the consumer's stream must wait on
         copy_stream (wait_copies). With bypass=True (prefill; see self.bypass) a
         miss may instead be yielded from its staging buffer: the consumer finds it
-        with src() and must queue its kernels before resuming the iterator."""
+        with src() and must queue its kernels before resuming the iterator.
+        batched=True yields lists instead: all the hits, then each set of misses that
+        landed together (bypass buffers stay valid until the iterator resumes)."""
         t0 = time.time()
         keys = [(layer, e) for e in experts]
         protect = set(keys)
@@ -633,8 +710,8 @@ class StreamCache:
                         self.stats["pf_used"] += 1
                         promote = False
                         with self.qlock:  # not started yet: re-queue at demand priority
-                            if f.prio > 0 and not f.started:
-                                f.cancel = promote = True
+                            if f.prio > 0 and self._cancel_unstarted(f):
+                                promote = True
                         if promote:
                             self._zombies.append(f)
                             f = self._submit(k, 0)
@@ -645,7 +722,10 @@ class StreamCache:
                     pending.append(f)
                 if hits:  # reads are queued: hand out the resident ones meanwhile
                     t1 = time.time()
-                    yield from hits
+                    if batched:
+                        yield list(hits)
+                    else:
+                        yield from hits
                     hits = []
                     t0 += time.time() - t1
                 # Install in completion order.
@@ -668,10 +748,15 @@ class StreamCache:
                         landed.append(f.key[1])
                 if landed:
                     t1 = time.time()
-                    for e in landed:
-                        yield e
-                        # the consumer has queued its kernels: a bypassed buffer can go
-                        self._release_bypass((layer, e))
+                    if batched:
+                        yield landed
+                        for e in landed:  # the consumer has queued its kernels
+                            self._release_bypass((layer, e))
+                    else:
+                        for e in landed:
+                            yield e
+                            # the consumer has queued its kernels: a bypassed buffer can go
+                            self._release_bypass((layer, e))
                     t0 += time.time() - t1
                 elif len(rest) == len(pending):
                     self._flush_prefetched(protect)
@@ -680,7 +765,11 @@ class StreamCache:
                             self.done_cv.wait(0.05)
                 pending = rest
             torch.xpu.current_stream(self.device).wait_stream(self.copy_stream)
-        yield from hits
+        if batched:
+            if hits:
+                yield list(hits)
+        else:
+            yield from hits
         for key in [k for k in self._byp if k[0] == layer]:  # not resumed after a yield
             self._release_bypass(key)
         self._flush_prefetched(protect)
@@ -811,9 +900,8 @@ class StreamCache:
             if self.staging.free or self.staging.pending:
                 return
             with self.qlock:
-                for _, _, f, _ in self.q:
-                    if f.prio > 0 and not f.started and not f.cancel:
-                        f.cancel = True
+                for f in self._queued():
+                    if f.prio > 0 and self._cancel_unstarted(f):
                         self.stats["pf_dropped"] += 1
                         if self.inflight.get(f.key) is f:
                             del self.inflight[f.key]
@@ -1108,10 +1196,9 @@ class StreamCache:
         self.pf_round += 1
         want = set(keys)
         with self.qlock:
-            old = {id(f): f for _, _, f, _ in self.q if f.prio > 0 and f.key not in want}
+            old = {id(f): f for f in self._queued() if f.prio > 0 and f.key not in want}
             for f in old.values():
-                if not f.started and not f.cancel:
-                    f.cancel = True
+                if self._cancel_unstarted(f):
                     self.stats["pf_dropped"] += 1
         for f in old.values():
             if f.cancel and self.inflight.get(f.key) is f:

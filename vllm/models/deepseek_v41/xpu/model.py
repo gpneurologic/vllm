@@ -67,6 +67,7 @@ from . import alloc_trim, expert_stats, prof
 from .mhc_xpu import XpuMHCPreDelayed
 from .gguf_loader import GgufEngramEmbedding, gguf_path, load_expert_slice, run_gguf_experts
 from .offload import DiskEngramEmbedding, ExpertCache, run_expert
+from .offload import _ENGRAM_BATCH, lookup_all as engram_lookup_all
 from . import stream as expert_stream
 
 logger = init_logger(__name__)
@@ -461,6 +462,10 @@ class XpuOffloadMoE(nn.Module):
         wf = w.reshape(-1)
         hit_set = {e for e in experts if (self.layer_id, e) in cache.lru}
         done: set = set()
+        # per layer, not per expert: the token row and routing weight of every sorted pair
+        rows_all = torch.div(order, k, rounding_mode="floor")
+        ws_all = wf[order].unsqueeze(1)
+        fused = gguf and _PF_FUSED[0] and _pf_fused_ready()
 
         def run(e):
             if e in done:
@@ -471,9 +476,12 @@ class XpuOffloadMoE(nn.Module):
                 return
             if e not in hit_set:
                 cache.wait_copies()
-            sel = order[starts[e]: starts[e] + n]
-            rows = torch.div(sel, k, rounding_mode="floor")
-            xs, ws = x[rows], wf[sel].unsqueeze(1)
+            rows = rows_all[starts[e]: starts[e] + n]
+            xs, ws = x[rows], ws_all[starts[e]: starts[e] + n]
+            if fused and _PF_FUSED[0]:
+                src, si = cache.src(self.layer_id, e)
+                self._run_fused(xs, src, si, cache.lay, ws, rows, out)
+                return
             if gguf:
                 src, si = cache.src(self.layer_id, e)  # a slot, or a bypassed miss's buffer
                 y = run_expert_gguf(xs, src, si, cache.lay, self.swiglu_limit, ws)
@@ -481,11 +489,102 @@ class XpuOffloadMoE(nn.Module):
                 y = run_expert(xs, cache.parts(self.layer_id, e), self.swiglu_limit, ws)
             out.index_add_(0, rows, y)
 
+        byp = x.shape[0] >= _BYPASS_MIN_T
+        if gguf and _PF_BATCH[0]:
+            self._prefill_batched(x, idx, w, out, cache, experts, counts, starts, order, k,
+                                  hit_set, done, byp, run)
+            return
         # bypass: long-prefill misses run from their staging buffers (VLLM_DS41_PREFILL_BYPASS)
-        for e in cache.ensure_iter(self.layer_id, experts, bypass=x.shape[0] >= _BYPASS_MIN_T):
+        for e in cache.ensure_iter(self.layer_id, experts, bypass=byp):
             run(e)
         for e in experts:  # all resident or already run now; none may be skipped
             run(e)
+
+    def _run_fused(self, xs, src, si, lay, ws, rows, out) -> None:
+        """VLLM_DS41_PF_FUSED=1 (gguf_stream_moe.run_expert_gguf_fused); the first call is
+        checked against run_expert_gguf (switched off on a mismatch)."""
+        from .gguf_stream_moe import run_expert_gguf, run_expert_gguf_fused
+
+        if _PF_FUSED[1]:
+            run_expert_gguf_fused(xs, src, si, lay, self.swiglu_limit, ws, rows, out)
+            return
+        _PF_FUSED[1] = True
+        before = out[rows].clone()
+        run_expert_gguf_fused(xs, src, si, lay, self.swiglu_limit, ws, rows, out)
+        got = out[rows] - before
+        ref = run_expert_gguf(xs, src, si, lay, self.swiglu_limit, ws)
+        rel = float((got - ref).norm() / ref.norm().clamp_min(1e-20))
+        if rel < 0.01 and bool(torch.isfinite(got).all()):
+            logger.info("DeepSeek V4.1 fused prefill experts: first expert (%d tokens) matches "
+                        "the unfused path (rel. diff %.2e)", xs.shape[0], rel)
+        else:
+            _PF_FUSED[0] = False
+            out[rows] = before + ref
+            logger.warning("DeepSeek V4.1 fused prefill experts: rel. diff %.3g to the unfused "
+                           "path; VLLM_DS41_PF_FUSED off", rel)
+
+    def _prefill_batched(self, x, idx, w, out, cache, experts, counts, starts, order, k,
+                         hit_set, done, byp, run_one) -> None:
+        """VLLM_DS41_PREFILL_BATCH=1: each set of experts the cache hands out together (all
+        hits, then misses that landed together) runs as grouped GEMMs (gguf_stream_prefill),
+        one call per weight source (pool slots / P2P staging buffers). The first call is
+        checked against the per-expert path; on a mismatch the batch path is switched off."""
+        from .gguf_stream_prefill import prefill_batch, quantize_x
+
+        xq = quantize_x(x)
+
+        def run_b(es):
+            es = [e for e in es if e not in done and counts[e]]
+            if not es:
+                return
+            if not _PF_BATCH[0]:
+                for e in es:
+                    run_one(e)
+                return
+            done.update(es)
+            if any(e not in hit_set for e in es):
+                cache.wait_copies()
+            groups: dict = {}
+            for e in es:
+                src, si = cache.src(self.layer_id, e)
+                key = "pool" if src is cache.pool else "stg"
+                groups.setdefault(key, {})[e] = si
+            check = not _PF_BATCH[1]
+            before = out.clone() if check else None
+            for key, rows in groups.items():
+                if key == "pool":
+                    base, stride = cache.pool, cache.pool.stride(0)
+                else:
+                    base, stride = cache.p2p.tensor, cache.p2p_stride
+                prefill_batch(x, xq, idx, w, out, base, stride, rows, cache.lay,
+                              self.swiglu_limit, cache.E)
+            if check:
+                _PF_BATCH[1] = True
+                from .gguf_stream_moe import run_expert_gguf
+
+                ref = torch.zeros_like(out)
+                wf = w.reshape(-1)
+                for e in es:
+                    sel = order[starts[e]: starts[e] + counts[e]]
+                    rows_t = torch.div(sel, k, rounding_mode="floor")
+                    s2, si2 = cache.src(self.layer_id, e)
+                    ref.index_add_(0, rows_t, run_expert_gguf(x[rows_t], s2, si2, cache.lay,
+                                                              self.swiglu_limit,
+                                                              wf[sel].unsqueeze(1)))
+                rel = float(((out - before) - ref).norm() / ref.norm().clamp_min(1e-20))
+                if rel < 0.03:
+                    logger.info("DeepSeek V4.1 batched prefill: first batch (%d experts, %s) "
+                                "matches the per-expert path (rel. diff %.4f)", len(es),
+                                "+".join(groups), rel)
+                else:
+                    _PF_BATCH[0] = False
+                    out.copy_(before + ref)
+                    logger.warning("DeepSeek V4.1 batched prefill: rel. diff %.4f to the "
+                                   "per-expert path; VLLM_DS41_PREFILL_BATCH off", rel)
+
+        for es in cache.ensure_iter(self.layer_id, experts, bypass=byp, batched=True):
+            run_b(es)
+        run_b(experts)  # all resident or already run now; none may be skipped
 
     def _check_async(self, x, idx, w, out, before, cache, decode, had_miss) -> None:
         """VLLM_DS41_STREAM_ASYNC_CHECK=1: redo the call the synchronous way
@@ -822,6 +921,51 @@ if os.environ.get("VLLM_DS41_PROFILE_EAGER"):
     _a, _, _b = os.environ["VLLM_DS41_PROFILE_EAGER"].partition(",")
     _EAGER_PROF_AT = (int(_a), int(_b or 20))
 _EAGER_PROF_ST: dict = {"n": 0}
+# VLLM_DS41_PROFILE_PREFILL=min_tokens[,count]: the same profiler over the first `count` (default 1)
+# forward steps with at least min_tokens tokens (prefill chunks, eager); the window closes at the
+# next forward step, so it holds those steps' whole GPU work.
+# VLLM_DS41_PREFILL_BATCH=1: prefill experts as grouped GEMMs per batch of experts
+# (gguf_stream_prefill); [on, first call checked]. Correct but 2.4-11x SLOWER than the
+# per-expert path on the B70 (Triton grouped GEMM, 2026-12-04 test_pf_batch.py); kept off.
+_PF_BATCH = [os.environ.get("VLLM_DS41_PREFILL_BATCH", "0") == "1", False]
+# VLLM_DS41_PF_FUSED=1: each prefill expert in 6 launches (gguf_stream_moe.run_expert_gguf_fused,
+# SYCL helpers in _ds41_iq_mmvq.so); [on, first call checked, library checked]. Correct (dequant
+# bit-identical) but 1.8x SLOWER (test_pf_fused.py, 2026-12-04): the per-expert path is GPU-bound
+# near the bf16 round trip of each expert's weights, and the SYCL dequant's stores are strided.
+_PF_FUSED = [os.environ.get("VLLM_DS41_PF_FUSED", "0") == "1", False, None]
+
+
+def _pf_fused_ready() -> bool:
+    if _PF_FUSED[2] is None:
+        from .gguf_stream_moe import pf_fused_ok
+
+        _PF_FUSED[2] = pf_fused_ok()
+        if not _PF_FUSED[2]:
+            logger.warning("VLLM_DS41_PF_FUSED=1 but _ds41_iq_mmvq.so has no prefill helpers; off")
+    return _PF_FUSED[2]
+_PREFILL_PROF_AT = None
+if os.environ.get("VLLM_DS41_PROFILE_PREFILL"):
+    _a, _, _b = os.environ["VLLM_DS41_PROFILE_PREFILL"].partition(",")
+    _PREFILL_PROF_AT = (int(_a), int(_b or 1))
+_PREFILL_PROF_ST: dict = {"n": 0, "k": 0, "done": False}
+
+
+def _prefill_prof_tick(ntok: int) -> None:
+    st = _PREFILL_PROF_ST
+    if st["done"]:
+        return
+    mt, cnt = _PREFILL_PROF_AT
+    if st["k"] and (ntok < mt or st["k"] >= cnt):
+        st["done"] = True
+        if st.get("prof") is not None:
+            st["n"] = 1 + cnt
+            _profile_tick(st, (1, cnt))
+        return
+    if ntok >= mt:
+        st["k"] += 1
+        if st["k"] == 1:
+            st["n"] = 1
+            _profile_tick(st, (1, cnt))
 
 
 class DeepseekV4DecoderLayer(nn.Module):
@@ -1024,6 +1168,8 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
         if _EAGER_PROF_AT and positions.shape[0] <= 4 and not torch.xpu.is_current_stream_capturing():
             _EAGER_PROF_ST["n"] += 1
             _profile_tick(_EAGER_PROF_ST, _EAGER_PROF_AT)
+        if _PREFILL_PROF_AT and not torch.xpu.is_current_stream_capturing():
+            _prefill_prof_tick(positions.shape[0])
         if get_pp_group().is_first_rank:
             hidden_states = (
                 inputs_embeds if inputs_embeds is not None else self.embed_input_ids(input_ids)
@@ -1050,11 +1196,22 @@ class DeepseekV4Model(nn.Module, EagleModelMixin):
                 engram_hashes, engram_mask = self.engram_hash.dummy_hashes(input_ids)
             if engram_hashes is not None:
                 gathered = gather_engram_hashes(engram_hashes, dp_shared_memory=False)
-                for layer in islice(self.layers, self.start_layer, self.end_layer):
-                    if getattr(layer, "engram", None) is not None:
-                        layer.engram.prepare_embeddings(
-                            gathered[:, layer.engram.layer_hash_index]
-                        )
+                engs = [layer.engram for layer in islice(self.layers, self.start_layer, self.end_layer)
+                        if getattr(layer, "engram", None) is not None]
+                if _ENGRAM_BATCH and engs and all(
+                        isinstance(e.embed_tokens, DiskEngramEmbedding)
+                        and getattr(e, "_prefetch_stream", None) is None
+                        and getattr(e, "staged_rows", None) is not None for e in engs):
+                    # all layers' rows in one lookup (offload.lookup_all)
+                    args = []
+                    for e in engs:
+                        h = gathered[:, e.layer_hash_index]
+                        assert e.staged_rows.shape[0] >= h.shape[0], "engram staging buffer too small"
+                        args += [h, e.staged_rows[: h.shape[0]]]
+                    engram_lookup_all(tuple(e.embed_tokens for e in engs), *args)
+                else:
+                    for e in engs:
+                        e.prepare_embeddings(gathered[:, e.layer_hash_index])
 
         _ps.__exit__(None, None, None)
         if _DEBUG:

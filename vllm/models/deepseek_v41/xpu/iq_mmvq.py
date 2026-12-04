@@ -106,3 +106,56 @@ def moe_mmvq2(xq: torch.Tensor, K: int, w: torch.Tensor, qtype: int, idx_flat: t
     if rc:
         raise RuntimeError(f"ds41_moe_mmvq2: {err.value.decode()}")
     return y
+
+
+# --- prefill helpers (ds41_iq_mmvq_has_prefill): one streamed expert at a time -----------------
+_PF_ERR = ctypes.create_string_buffer(_ERR)
+
+
+def has_prefill() -> bool:
+    return available() and hasattr(lib(), "ds41_iq_mmvq_has_prefill")
+
+
+def _pf():
+    L = lib()
+    if not getattr(L, "_ds41_pf", False):
+        vp, i, i64, cp, f = (ctypes.c_void_p, ctypes.c_int, ctypes.c_int64, ctypes.c_char_p,
+                             ctypes.c_float)
+        L.ds41_dequant2_bf16.argtypes = [vp, i, vp, i, i, i64, vp, i, vp, i, i, i64, vp, cp, i]
+        L.ds41_dequant2_bf16.restype = i
+        L.ds41_swiglu_scale_bf16.argtypes = [vp, vp, i, i, vp, i64, f, vp, cp, i]
+        L.ds41_swiglu_scale_bf16.restype = i
+        L.ds41_scatter_add_rows.argtypes = [vp, vp, i, i, vp, vp, cp, i]
+        L.ds41_scatter_add_rows.restype = i
+        L._ds41_pf = True
+    return L
+
+
+def dequant2_bf16(q: int, a_ptr: int, qt_a: int, n_a: int, k_a: int, rb_a: int, dst_a: torch.Tensor,
+                  b_ptr: int, qt_b: int, n_b: int, k_b: int, rb_b: int, dst_b: torch.Tensor) -> None:
+    """Two GGUF matrices (device byte addresses a_ptr / b_ptr, rows rb_* bytes apart) -> bf16
+    dst_a [n_a, k_a], dst_b [n_b, k_b] (contiguous). q: the stream's sycl queue (_queue)."""
+    rc = _pf().ds41_dequant2_bf16(q, qt_a, a_ptr, n_a, k_a, rb_a, dst_a.data_ptr(), qt_b, b_ptr,
+                                  n_b, k_b, rb_b, dst_b.data_ptr(), _PF_ERR, _ERR)
+    if rc:
+        raise RuntimeError(f"ds41_dequant2_bf16: {_PF_ERR.value.decode()}")
+
+
+def swiglu_scale_bf16(q: int, h: torch.Tensor, w: torch.Tensor, limit: float,
+                      a: torch.Tensor) -> None:
+    """a [n, I] bf16 = silu(clamp(h[:, :I])) * clamp(h[:, I:]) * w[:, 0], h [n, 2I] bf16
+    contiguous, w [n, 1] fp32 (any row stride)."""
+    n, I2 = h.shape
+    rc = _pf().ds41_swiglu_scale_bf16(q, h.data_ptr(), n, I2 // 2, w.data_ptr(), w.stride(0),
+                                      float(limit or 0.0), a.data_ptr(), _PF_ERR, _ERR)
+    if rc:
+        raise RuntimeError(f"ds41_swiglu_scale_bf16: {_PF_ERR.value.decode()}")
+
+
+def scatter_add_rows(q: int, y: torch.Tensor, rows: torch.Tensor, out: torch.Tensor) -> None:
+    """out[rows[t]] += y[t].float(); y [n, H] bf16 contiguous, rows int64 distinct, out fp32."""
+    n, H = y.shape
+    rc = _pf().ds41_scatter_add_rows(q, y.data_ptr(), n, H, rows.data_ptr(), out.data_ptr(),
+                                     _PF_ERR, _ERR)
+    if rc:
+        raise RuntimeError(f"ds41_scatter_add_rows: {_PF_ERR.value.decode()}")

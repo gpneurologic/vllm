@@ -195,6 +195,32 @@ _engram_pool = None
 _ENGRAM_PINNED = os.environ.get("VLLM_DS41_ENGRAM_PINNED", "0") == "1"
 _pinned_bufs: dict = {}
 _pinned_log = [0]
+# VLLM_DS41_ENGRAM_TIMING=1: host time of each real lookup split into the wait for the hash ids
+# (GPU -> host, waits for the queued GPU work), the row gather (page faults; major faults counted)
+# and the upload/dequant launch; logged per table every 500 lookups.
+_ENGRAM_TIMING = os.environ.get("VLLM_DS41_ENGRAM_TIMING", "0") == "1"
+_et: dict = {}
+# VLLM_DS41_ENGRAM_FAKE=1 (timing only, output is wrong): lookups write zero rows without
+# copying the hash ids to the host or reading the tables, so a run shows the step time with
+# a free lookup (the Engram math on the GPU still runs).
+_ENGRAM_FAKE = os.environ.get("VLLM_DS41_ENGRAM_FAKE", "0") == "1"
+
+
+def _et_note(table: str, n_rows: int, t0: float, t1: float, t2: float, t3: float, flt: int) -> None:
+    s = _et.setdefault(table, {"n": 0, "wait": 0.0, "gather": 0.0, "up": 0.0, "rows": 0, "flt": 0})
+    s["n"] += 1
+    s["wait"] += t1 - t0
+    s["gather"] += t2 - t1
+    s["up"] += t3 - t2
+    s["rows"] += n_rows
+    s["flt"] += flt
+    if s["n"] % 500 == 0:
+        n = s["n"]
+        logger.info("Engram lookup %s (ms per lookup, %d lookups): hash wait %.2f, gather %.2f, "
+                    "upload %.2f; %.0f rows, %.0f major faults per lookup", table, n,
+                    s["wait"] / n * 1e3, s["gather"] / n * 1e3, s["up"] / n * 1e3,
+                    s["rows"] / n, s["flt"] / n)
+        _et[table] = {"n": 0, "wait": 0.0, "gather": 0.0, "up": 0.0, "rows": 0, "flt": 0}
 
 
 def _pinned_out(key, n: int, w: int, dtype) -> torch.Tensor:
@@ -231,6 +257,105 @@ def gather_rows(jobs: list, outs: list | None = None) -> list:
             parts.append((t, i[a:a + per], o[a:a + per]))
     list(_engram_pool.map(lambda p: np.take(p[0], p[1], axis=0, out=p[2]), parts))
     return outs
+
+
+# VLLM_DS41_ENGRAM_BATCH=1: model.py looks up all Engram layers of a step in one call
+# (lookup_all): one copy of the hash ids to the host, the pages of every row requested at once
+# with MADV_WILLNEED (the kernel runs those NVMe reads in parallel; no thread hand-offs), one
+# gather into one buffer, one upload. The per-table path does each of these table by table.
+_ENGRAM_BATCH = os.environ.get("VLLM_DS41_ENGRAM_BATCH", "0") == "1"
+_PAGE = mmap.PAGESIZE
+
+
+def _willneed(files: "CheckpointFiles", name: str, ids: np.ndarray) -> None:
+    """Start reading the pages of rows `ids` of tensor `name` (asynchronous readahead of
+    just those pages; the gather then waits only for reads still in flight)."""
+    f, off, nb, _, shape = files.index[name]
+    rb = nb // shape[0]
+    mm = files.maps[f]
+    s = off + np.unique(ids) * rb
+    a = s & ~(_PAGE - 1)
+    for p, ln in zip(a.tolist(), (s + rb - a).tolist()):
+        mm.madvise(mmap.MADV_WILLNEED, p, ln)
+
+
+@eager_break_during_capture
+def lookup_all(tables: tuple, *args) -> None:
+    """tables[i].lookup(args[2 i], args[2 i + 1]) for every i, done together
+    (VLLM_DS41_ENGRAM_BATCH). `tables`: DiskEngramEmbedding modules."""
+    from vllm.compilation.breakable_cudagraph import BreakableCUDAGraphCapture
+    from vllm.forward_context import get_forward_context, is_forward_context_available
+
+    hs, rs = args[0::2], args[1::2]
+    if (not (is_forward_context_available()
+             and isinstance(get_forward_context().attn_metadata, dict))
+            or BreakableCUDAGraphCapture.current() is not None):
+        for r in rs:  # profile / warm-up pass or graph capture: no disk reads
+            r.zero_()
+        return
+    for t in tables:
+        for hook in STEP_HOOKS:
+            hook(t.wname)
+    if _ENGRAM_FAKE:
+        for r in rs:
+            r.zero_()
+        return
+    tw0, ts0 = tables[0].files.table(tables[0].wname), tables[0].files.table(tables[0].sname)
+    W, S = tw0.shape[1], ts0.shape[1]
+    if any(t.files.table(t.wname).shape[1] != W or t.files.table(t.sname).shape[1] != S
+           for t in tables):
+        for t, h, r in zip(tables, hs, rs):
+            t.lookup(h, r)
+        return
+    locs = []
+    for t, h, r in zip(tables, hs, rs):
+        loc = h[:, t.head_start:t.head_end]
+        if loc.shape[1] < r.shape[1]:
+            r[:, loc.shape[1]:].zero_()
+        locs.append(loc)
+    sizes = [loc.numel() for loc in locs]
+    if sum(sizes) == 0:
+        return
+    if _ENGRAM_TIMING:
+        import resource
+        t0 = time.perf_counter()
+    flat = torch.cat([loc.reshape(-1) for loc in locs]).cpu().numpy().astype(np.int64)
+    if _ENGRAM_TIMING:
+        t1 = time.perf_counter()
+        f0 = resource.getrusage(resource.RUSAGE_SELF).ru_majflt
+    segs, o = [], 0
+    for t, m in zip(tables, sizes):
+        ids = flat[o:o + m]
+        bad = (ids < 0) | (ids >= t.files.index[t.wname][4][0])
+        if bad.any():
+            ids = np.where(bad, 0, ids)  # graph capture's dummy hashes; real ones are in range
+        else:
+            bad = None
+        if m:
+            _willneed(t.files, t.wname, ids)
+            _willneed(t.files, t.sname, ids)
+        segs.append((o, m, ids, bad))
+        o += m
+    buf = np.empty((len(flat), W + S), dtype=np.uint8)
+    for t, (o, m, ids, _) in zip(tables, segs):
+        if m:
+            buf[o:o + m, :W] = t.files.table(t.wname)[ids]
+            buf[o:o + m, W:] = t.files.table(t.sname)[ids]
+    if _ENGRAM_TIMING:
+        t2 = time.perf_counter()
+        f1 = resource.getrusage(resource.RUSAGE_SELF).ru_majflt
+    dev = torch.from_numpy(buf).to(rs[0].device)
+    for t, r, loc, (o, m, ids, bad) in zip(tables, rs, locs, segs):
+        if not m:
+            continue
+        n, c = loc.shape
+        v = dev[o:o + m, :W].view(torch.float8_e4m3fn).float().unflatten(-1, (-1, t.block_size))
+        v = (v * _e8m0(dev[o:o + m, W:]).unsqueeze(-1)).flatten(-2)
+        if bad is not None:
+            v[torch.from_numpy(bad).to(v.device)] = 0
+        r[:, :c].copy_(v.view(n, c, t.dim).to(r.dtype))
+    if _ENGRAM_TIMING:
+        _et_note("all tables", len(flat), t0, t1, t2, time.perf_counter(), f1 - f0)
 
 
 def engram_table_shards(folder: str) -> set[str]:
@@ -462,6 +587,9 @@ class DiskEngramEmbedding(nn.Module):
             return
         for hook in STEP_HOOKS:  # once-per-step host work of other modules (model.py)
             hook(self.wname)
+        if _ENGRAM_FAKE:
+            rows.zero_()
+            return
         local = hash_ids[:, self.head_start : self.head_end]
         n, c = local.shape
         if n == 0:
@@ -470,7 +598,13 @@ class DiskEngramEmbedding(nn.Module):
             rows[:, c:].zero_()
         if c == 0:
             return
+        if _ENGRAM_TIMING:
+            import resource
+            t0 = time.perf_counter()
         flat = local.reshape(-1).cpu().numpy().astype(np.int64)
+        if _ENGRAM_TIMING:
+            t1 = time.perf_counter()
+            f0 = resource.getrusage(resource.RUSAGE_SELF).ru_majflt
         n_rows = self.files.index[self.wname][4][0]
         bad = (flat < 0) | (flat >= n_rows)
         if bad.any():
@@ -486,6 +620,9 @@ class DiskEngramEmbedding(nn.Module):
             sc = ps.to(rows.device)
         else:
             vals, sc = gather_rows([(tw, flat), (ts, flat)])
+            if _ENGRAM_TIMING:
+                t2 = time.perf_counter()
+                f1 = resource.getrusage(resource.RUSAGE_SELF).ru_majflt
             vals = torch.from_numpy(vals).to(rows.device)
             sc = torch.from_numpy(sc).to(rows.device)
         v = vals.view(torch.float8_e4m3fn).float().unflatten(-1, (-1, self.block_size))
@@ -493,3 +630,5 @@ class DiskEngramEmbedding(nn.Module):
         if bad.any():
             v[torch.from_numpy(bad).to(v.device)] = 0
         rows[:, :c].copy_(v.view(n, c, self.dim).to(rows.dtype))
+        if _ENGRAM_TIMING and not _ENGRAM_PINNED:
+            _et_note(self.wname, len(flat), t0, t1, t2, time.perf_counter(), f1 - f0)
