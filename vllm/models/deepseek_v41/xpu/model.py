@@ -914,6 +914,13 @@ def _profile_tick(st: dict, at: tuple) -> None:
 if expert_stream.TIMING == 3:
     _time_graph_replay()
 
+# VLLM_DS41_STEP_TRACE=start,steps[,every]: host and GPU timestamps at every boundary of a decode
+# step (step_trace.py), to see where the GPU waits.
+if os.environ.get("VLLM_DS41_STEP_TRACE"):
+    from .step_trace import install as _install_step_trace
+
+    _install_step_trace()
+
 # VLLM_DS41_PROFILE_EAGER=start,count: the same torch profiler window over eager
 # decode steps (the profiler hangs graph replays on XPU).
 _EAGER_PROF_AT = None

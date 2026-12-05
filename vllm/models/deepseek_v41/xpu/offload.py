@@ -320,6 +320,9 @@ def lookup_all(tables: tuple, *args) -> None:
         import resource
         t0 = time.perf_counter()
     flat = torch.cat([loc.reshape(-1) for loc in locs]).cpu().numpy().astype(np.int64)
+    from .step_trace import _mark as _st_mark  # no-op unless a VLLM_DS41_STEP_TRACE window is open
+
+    _st_mark("engram: hash on host")
     if _ENGRAM_TIMING:
         t1 = time.perf_counter()
         f0 = resource.getrusage(resource.RUSAGE_SELF).ru_majflt
@@ -344,6 +347,7 @@ def lookup_all(tables: tuple, *args) -> None:
     if _ENGRAM_TIMING:
         t2 = time.perf_counter()
         f1 = resource.getrusage(resource.RUSAGE_SELF).ru_majflt
+    _st_mark("engram: rows gathered")
     dev = torch.from_numpy(buf).to(rs[0].device)
     for t, r, loc, (o, m, ids, bad) in zip(tables, rs, locs, segs):
         if not m:
