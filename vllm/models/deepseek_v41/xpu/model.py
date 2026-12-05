@@ -62,6 +62,7 @@ from vllm.models.deepseek_v41.common.mm_preprocess import image_sentinel_mask
 from vllm.sequence import IntermediateTensors
 from vllm.utils.math_utils import cdiv
 
+from . import decode_fuse as _decode_fuse
 from .attention_xpu import DeepseekV41XPUAttention
 from . import alloc_trim, expert_stats, prof
 from .mhc_xpu import XpuMHCPreDelayed
@@ -82,6 +83,13 @@ _INT4_WO_A = __import__("os").environ.get("VLLM_DS41_INT4_WO_A", "0") == "1"
 # embedding / LM head: fp8 (32x32 blocks; default), int4 (~1.7% perplexity), bf16
 _VOCAB_FORMAT = __import__("os").environ.get("VLLM_DS41_VOCAB_FORMAT", "fp8")
 _ROUTER_F32_CACHE = __import__("os").environ.get("VLLM_DS41_ROUTER_F32_CACHE") == "1"
+# VLLM_DS41_ROUTER_FUSED=1 (default): decode router logits in one Triton pass over the bf16
+# gate weight (decode_fuse.router_logits) instead of converting the 384 x 5120 weight to fp32
+# on every call (25 us per layer, 1 ms per decode step) for an fp32 GEMM. Same fp32 math.
+_ROUTER_FUSED = __import__("os").environ.get("VLLM_DS41_ROUTER_FUSED", "1") == "1"
+# VLLM_DS41_TOPK_FUSED=1 (default): routing top-k (sqrt softplus, bias, renormalize) in one
+# Triton program per token for decode batches: 14 -> 5 us per layer at 2 tokens, same experts.
+_TOPK_FUSED = __import__("os").environ.get("VLLM_DS41_TOPK_FUSED", "1") == "1"
 # Reduce the MoE output in bf16 instead of fp32 for steps of at least this
 # many tokens (0 = always fp32; default 64: prefill only).
 _AR_BF16_MIN_T = int(os.environ.get("VLLM_DS41_AR_BF16_MIN_T", "64"))
@@ -269,18 +277,25 @@ class XpuOffloadMoE(nn.Module):
 
     def _route(self, x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """sqrt(softplus) scores, top-k on scores + bias, renormalized x scale."""
-        if _ROUTER_F32_CACHE:
-            if self._gate_f32 is None:
-                self._gate_f32 = self.gate.weight.float()
-            gate_w = self._gate_f32
+        if _ROUTER_FUSED and x.dim() == 2 and 0 < x.shape[0] <= _decode_fuse.MAX_T:
+            logits = _decode_fuse.router_logits(x if x.stride(1) == 1 else x.contiguous(),
+                                                self.gate.weight)
         else:
-            gate_w = self.gate.weight.float()  # temporary: no persistent fp32 copy
-        logits = F.linear(x.float(), gate_w)
+            if _ROUTER_F32_CACHE:
+                if self._gate_f32 is None:
+                    self._gate_f32 = self.gate.weight.float()
+                gate_w = self._gate_f32
+            else:
+                gate_w = self.gate.weight.float()  # temporary: no persistent fp32 copy
+            logits = F.linear(x.float(), gate_w)
         if _TORCH_ROUTER:
             scores = F.softplus(logits).sqrt()
             idx = (scores + self.gate.e_score_correction_bias).topk(self.topk, dim=-1)[1]
             w = scores.gather(1, idx)
             return w / (w.sum(-1, keepdim=True) + 1e-20) * self.route_scale, idx
+        if _TOPK_FUSED and 0 < x.shape[0] <= _decode_fuse.MAX_T:
+            return _decode_fuse.topk_softplus_sqrt(
+                logits, self.gate.e_score_correction_bias, self.topk, self.route_scale)
         from vllm import _custom_ops as ops
 
         T = x.shape[0]
@@ -352,7 +367,7 @@ class XpuOffloadMoE(nn.Module):
                     )
         if "shared" not in _ABLATE:
             with prof.section("shared_expert"):
-                out = out + self.shared_experts(x).float()
+                out.add_(self.shared_experts(x))  # fp32 += bf16 in one kernel (no .float() copy)
         if self.tp_size > 1 and "allreduce" not in _ABLATE:
             with prof.section("allreduce"):
                 if _AR_BF16_MIN_T and x.shape[0] >= _AR_BF16_MIN_T:
@@ -895,7 +910,14 @@ def _profile_tick(st: dict, at: tuple) -> None:
         if torch.distributed.is_initialized() and torch.distributed.get_rank() != 0:
             return  # rank 0 only: the profiler's host memory adds up per worker
         torch.xpu.synchronize()
-        p = profile(activities=[ProfilerActivity.XPU])
+        if os.environ.get("VLLM_DS41_PROFILE_TRACE"):
+            # Host ops with shapes and Python stacks too, saved as a Chrome trace to
+            # VLLM_DS41_PROFILE_TRACE (a .json path): kernels by the code that launched them
+            # (~/bench/streamexp/prof_attrib.py). Keep the window short (~5 steps).
+            p = profile(activities=[ProfilerActivity.CPU, ProfilerActivity.XPU],
+                        record_shapes=True, with_stack=True)
+        else:
+            p = profile(activities=[ProfilerActivity.XPU])
         p.__enter__()
         st["prof"], st["prof_t"] = p, time.perf_counter()
     elif n == at[0] + at[1] and st.get("prof") is not None:
@@ -908,11 +930,19 @@ def _profile_tick(st: dict, at: tuple) -> None:
         logger.info("profile: %d replays, wall %.2f ms per replay, XPU kernel time %.2f ms per "
                     "replay\n%s", at[1], wall / at[1] * 1e3, tot / at[1] / 1e3,
                     ka.table(sort_by="self_device_time_total", row_limit=45, max_name_column_width=70))
+        if os.environ.get("VLLM_DS41_PROFILE_TRACE"):
+            p.export_chrome_trace(os.environ["VLLM_DS41_PROFILE_TRACE"])
+            logger.info("profile trace saved to %s", os.environ["VLLM_DS41_PROFILE_TRACE"])
         del p, ka
 
 
 if expert_stream.TIMING == 3:
     _time_graph_replay()
+
+# VLLM_DS41_SWIGLU_FUSED=1 (default): SiluAndMulWithClamp (shared experts) in one launch for
+# decode batches instead of ~7 bf16 elementwise launches (decode_fuse.py).
+if os.environ.get("VLLM_DS41_SWIGLU_FUSED", "1") == "1":
+    _decode_fuse.install_swiglu_clamp()
 
 # VLLM_DS41_STEP_TRACE=start,steps[,every]: host and GPU timestamps at every boundary of a decode
 # step (step_trace.py), to see where the GPU waits.

@@ -101,6 +101,11 @@ def _gate_kernel(part_ptr, scale_ptr, base_ptr, res_ptr, prev_ptr,
     tl.store(out_ptr + t * H + offs, out.to(out_ptr.dtype.element_ty), mask=m)
 
 
+# Columns per _mix_kernel program. 1024 made each program hold a 32 x 1024 fp32 tile of fn
+# (register spills): 46 us per call for 2 tokens on a B70 vs 7.7 us at 512 (mhc_bench.py,
+# 2026-12-05; 512 is the fastest for 1-4 tokens). VLLM_DS41_MHC_BLOCK_D overrides.
+_BLOCK_D = int(__import__("os").environ.get("VLLM_DS41_MHC_BLOCK_D", "512"))
+
 # From this many tokens the mix is one fp32 matmul [T, D] x [D, NMIX] (the split-K
 # GEMV kernel re-reads fn, ~1.5 MB, for every token).
 _MATMUL_MIN_T = int(__import__("os").environ.get("VLLM_DS41_MHC_MATMUL_MIN_T", "32"))
@@ -108,9 +113,10 @@ _MATMUL_MIN_T = int(__import__("os").environ.get("VLLM_DS41_MHC_MATMUL_MIN_T", "
 
 def mhc_pre_delayed_triton(residual, fn, hc_scale, hc_base, rms_eps, hc_pre_eps,
                            hc_sinkhorn_eps, hc_post_mult_value, sinkhorn_repeat,
-                           pre_mix=None, x=None, block_d: int = 1024, block_h: int = 1024):
+                           pre_mix=None, x=None, block_d: int | None = None, block_h: int = 1024):
     """Returns (post [T, HC, 1], comb [T, HC, HC], layer_input [T, H], pre [T, HC])."""
     T, HC, H = residual.shape
+    block_d = block_d or _BLOCK_D
     src = (residual.reshape(T, HC * H) if x is None else x).contiguous()
     D = src.shape[1]
     NMIX = fn.shape[0]

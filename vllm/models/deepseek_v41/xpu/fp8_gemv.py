@@ -52,12 +52,24 @@ def _launch(x3, w, s, groups, out_dtype, block_n, block_k, k_per, num_warps=4):
     )
     if split == 1:
         return y[0]
+    if _FUSED_SUM:
+        # partials summed in fp32 in split order, rounded once: one launch instead of a
+        # reduction plus a dtype copy (phase 28)
+        from .decode_fuse import _sum_cast_kernel
+
+        out = torch.empty(T, N, dtype=out_dtype, device=x3.device)
+        _sum_cast_kernel[(triton.cdiv(T * N, 1024),)](y, out, T * N, split, BLOCK=1024)
+        return out
     return y.sum(0).to(out_dtype)
+
+
+_FUSED_SUM = os.environ.get("VLLM_DS41_FP8_FUSED_SUM", "1") == "1"
 
 
 def fp8_grouped_gemv(x: torch.Tensor, w: torch.Tensor, s: torch.Tensor, groups: int,
                      block_n: int | None = None, block_k: int | None = None,
-                     k_per: int | None = None, num_warps: int | None = None) -> torch.Tensor:
+                     k_per: int | None = None, num_warps: int | None = None,
+                     out_dtype: torch.dtype = torch.float32) -> torch.Tensor:
     """x [T, G, K] (any float dtype), w [G*R, K] fp8, s [G*R/32, K/32] float.
     Returns float32 [T, G, R].
 
@@ -74,7 +86,7 @@ def fp8_grouped_gemv(x: torch.Tensor, w: torch.Tensor, s: torch.Tensor, groups: 
     assert (N // G) % block_n == 0
     if s.dtype == torch.float8_e8m0fnu:
         s = s.view(torch.uint8).to(torch.int32).sub(127).float().exp2()
-    y = _launch(x.contiguous(), w, s, G, torch.float32, block_n, block_k, k_per,
+    y = _launch(x.contiguous(), w, s, G, out_dtype, block_n, block_k, k_per,
                 num_warps or 4)
     return y.view(T, G, N // G)
 

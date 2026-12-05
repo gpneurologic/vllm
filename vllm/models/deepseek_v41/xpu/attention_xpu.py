@@ -263,7 +263,8 @@ class DeepseekV41XPUAttention(DeepseekV4Attention):
             if T <= _WO_A_GEMV_MAX_TOKENS and self.wo_a.weight.dtype == torch.float8_e4m3fn:
                 if self._wo_a_sf is None:
                     self.prepare_decode_weights()
-                z = fp8_grouped_gemv(ob, self.wo_a.weight.data, self._wo_a_sf, g)
+                z = fp8_grouped_gemv(ob, self.wo_a.weight.data, self._wo_a_sf, g,
+                                     out_dtype=torch.bfloat16)
                 return self._wo_b_proj(z.to(torch.bfloat16).flatten(1))
             return self._wo_b_proj(self._wo_a_dequant_einsum(ob, g).flatten(1))
         _gptj_rope(o, positions, self.rotary_emb.cos_sin_cache, inverse=True)
@@ -283,7 +284,8 @@ class DeepseekV41XPUAttention(DeepseekV4Attention):
             if self._wo_a_sf is None:
                 self.prepare_decode_weights()
             ob = _act_fp8_roundtrip(o).to(torch.bfloat16)
-            z = fp8_grouped_gemv(ob, self.wo_a.weight.data, self._wo_a_sf, g)
+            z = fp8_grouped_gemv(ob, self.wo_a.weight.data, self._wo_a_sf, g,
+                                     out_dtype=torch.bfloat16)
             return self._wo_b_proj(z.to(torch.bfloat16).flatten(1))
         o = _act_fp8_roundtrip(o).to(torch.bfloat16)
         return self._wo_b_proj(self._wo_a_dequant_einsum(o, g).flatten(1))
