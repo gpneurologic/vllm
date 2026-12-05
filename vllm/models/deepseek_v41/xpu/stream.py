@@ -1069,33 +1069,90 @@ class StreamCache:
             return
         ev = self._grec_ev
         if ev is not None and ev.query():
-            self._grec_ev = ev = None
-            h = self._grec_host
-            st = self.stats
-            for layer, (lo, nl) in self._grec_rows.items():
-                used = torch.nonzero(h[layer, nl: 2 * nl] > 0).flatten()
-                if used.numel() == 0:
-                    continue
-                shares = h[layer, : nl][used].tolist()
-                for i, share in zip(used.tolist(), shares):
-                    key = (layer, lo + i)
-                    if key in self.lru:
-                        self.lru.move_to_end(key)
-                        st["hits"] += 1
-                        continue
-                    st["skipped"] = st.get("skipped", 0) + 1
-                    st["misses"] += 1
-                    if self.step_noinstall or key in self.inflight or key in self._landing_keys:
-                        continue
-                    heavy = share >= self.step_heavy
-                    st["skip_heavy"] = st.get("skip_heavy", 0) + heavy
-                    self._bg_submit(key, 0 if heavy else 1)
+            self._grec_take()
+            ev = None
         if ev is None and self._grec_rows:
             self._grec_host.copy_(self._grec_dev, non_blocking=True)
             self._grec_ev = torch.xpu.Event()
             self._grec_ev.record()
         self._grec_steps += 1
         self.step_layer()
+
+    def graph_collect(self) -> None:
+        """VLLM_DS41_STEP_GRAPH_EARLY: right after the Engram lookup's wait for the GPU, the
+        record copy that graph_step started at this lookup has landed (it was queued before
+        the hash copy the lookup waited for), so take it now: the misses of the previous step
+        are read one step sooner than when graph_step takes them at the next step's lookup."""
+        ev = getattr(self, "_grec_ev", None)
+        if ev is None or not ev.query():
+            return
+        t0 = time.perf_counter()
+        self._grec_take()
+        st = self.stats
+        st["grec_s"] = st.get("grec_s", 0.0) + time.perf_counter() - t0
+        st["grec_n"] = st.get("grec_n", 0) + 1
+
+    def graph_poll(self) -> None:
+        """VLLM_DS41_STEP_GRAPH_POLL: called repeatedly while the host waits for the GPU at the
+        Engram lookup. Takes the record copy once it lands, then does the housekeeping eager
+        step mode does at each of its 43 layers (installs of landed reads, staging reclaim,
+        quarantine, retries); with the step graph alone that ran once per step, which kept
+        the read pipeline from keeping up with four chats (17% of lookups skipped vs 8%)."""
+        self.graph_collect()
+        self.step_layer()
+
+    def _grec_take(self) -> None:
+        """Count and act on the landed in-graph miss records: hits refresh the LRU, misses
+        (skipped by the kernels) queue background reads."""
+        self._grec_ev = None
+        h = self._grec_host
+        st = self.stats
+        rows = self._grec_rows
+        nls = {nl for _, nl in rows.values()}
+        if len(nls) == 1:  # one nonzero over all layers instead of one per layer
+            nl = nls.pop()
+            lay, idx = torch.nonzero(h[:, nl: 2 * nl] > 0, as_tuple=True)
+            shares = h[:, :nl][lay, idx].tolist()
+            found = [(layer, rows[layer][0] + i, share)
+                     for layer, i, share in zip(lay.tolist(), idx.tolist(), shares)
+                     if layer in rows]
+        else:
+            found = []
+            for layer, (lo, nl) in rows.items():
+                used = torch.nonzero(h[layer, nl: 2 * nl] > 0).flatten()
+                if used.numel():
+                    found += [(layer, lo + i, share) for i, share in
+                              zip(used.tolist(), h[layer, :nl][used].tolist())]
+        truth = getattr(self, "_grec_kernel_truth", False)
+        for layer, e, share in found:
+            key = (layer, e)
+            if truth:
+                # VLLM_DS41_STEP_GRAPH_EARLY: hit or miss as the kernel saw it (share > 0: it
+                # had no slot), not as the LRU stands a step or two later. An expert the kernel
+                # used and the cache dropped since is not re-read; one it skipped and that was
+                # installed since is counted as skipped but needs no read.
+                if share <= 0:
+                    st["hits"] += 1
+                    if key in self.lru:
+                        self.lru.move_to_end(key)
+                    continue
+                st["skipped"] = st.get("skipped", 0) + 1
+                st["misses"] += 1
+                if key in self.lru:
+                    self.lru.move_to_end(key)
+                    continue
+            else:
+                if key in self.lru:
+                    self.lru.move_to_end(key)
+                    st["hits"] += 1
+                    continue
+                st["skipped"] = st.get("skipped", 0) + 1
+                st["misses"] += 1
+            if self.step_noinstall or key in self.inflight or key in self._landing_keys:
+                continue
+            heavy = share >= self.step_heavy
+            st["skip_heavy"] = st.get("skip_heavy", 0) + heavy
+            self._bg_submit(key, 0 if heavy else 1)
 
     def step_layer(self) -> None:
         """Host work at the start of a step-mode MoE layer; never waits for the GPU."""
@@ -1295,6 +1352,9 @@ class StreamCache:
             logger.info("expert step mode host ms per layer: housekeeping %.3f, kernel launch %.3f, "
                         "recorder %.3f (%d calls)", 1e3 * s["st_layer"] / n, 1e3 * s["st_launch"] / n,
                         1e3 * s["st_rec"] / n, n)
+        if s.get("grec_n"):
+            logger.info("expert step graph: records taken right after the Engram wait %d times, "
+                        "%.3f ms host each", s["grec_n"], 1e3 * s["grec_s"] / s["grec_n"])
         if self.step_mode and s.get("bg_issued") is not None:
             bad = int(self._bad.item()) if self._bad is not None else -1
             logger.info("expert step mode: %d misses skipped (%d heavy), %d reads, %d installs, "

@@ -796,8 +796,30 @@ def _step_graph_prepare() -> None:
             cache.graph_step()
 
     STEP_HOOKS.append(hook)
+    early = os.environ.get("VLLM_DS41_STEP_GRAPH_EARLY", "0") == "1"
+    # VLLM_DS41_STEP_GRAPH_POLL=1 (implies EARLY): while the host waits for the GPU's hashes at
+    # the batched Engram lookup, run the stream housekeeping repeatedly (cache.graph_poll).
+    poll = os.environ.get("VLLM_DS41_STEP_GRAPH_POLL", "0") == "1"
+    early = early or poll
+    if early:
+        # The record copy graph_step queues at the step's first Engram lookup (records of the
+        # previous step) has landed once the batched lookup waited for the hashes: take it
+        # there, so misses are read one step sooner (the step graph skipped 11% of expert
+        # lookups vs 7% eager; GSM8K-250 226 vs 233, 2026-12-04). Batched Engram only.
+        from .offload import _ENGRAM_BATCH, STEP_POLL_HOOKS, STEP_POST_HOOKS
+
+        if _ENGRAM_BATCH:
+            STEP_POST_HOOKS.append(cache.graph_collect)
+            cache._grec_kernel_truth = True  # count hits/misses as the kernel saw them
+            if poll:
+                STEP_POLL_HOOKS.append(cache.graph_poll)
+        else:
+            early = poll = False
+            logger.warning("VLLM_DS41_STEP_GRAPH_EARLY/_POLL need VLLM_DS41_ENGRAM_BATCH=1; off")
     _STEP_GRAPH_STATE["ready"] = True
-    logger.info("DeepSeek V4.1: step-mode MoE inside the decode graphs (VLLM_DS41_STEP_GRAPH)")
+    logger.info("DeepSeek V4.1: step-mode MoE inside the decode graphs (VLLM_DS41_STEP_GRAPH%s%s)",
+                ", records taken right after the Engram wait" if early else "",
+                ", housekeeping while waiting for the hashes" if poll else "")
 
 
 if _STEP_GRAPH:

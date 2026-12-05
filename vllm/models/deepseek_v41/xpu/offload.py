@@ -186,7 +186,42 @@ _ENGRAM_THREADS = int(os.environ.get("VLLM_DS41_ENGRAM_THREADS", "64"))
 # Callables run at the start of each real Engram lookup (an eager segment that every forward
 # passes through, also when the rest of the step is a graph replay), with the table name.
 STEP_HOOKS: list = []
+# Callables run once the batched lookup (lookup_all) has waited for the GPU's hashes and queued
+# the row upload: work queued on the GPU before that wait has finished.
+STEP_POST_HOOKS: list = []
+# Callables run repeatedly while the batched lookup waits for the GPU's hashes (instead of one
+# blocking copy): host work that would otherwise wait for the next step (VLLM_DS41_STEP_GRAPH_POLL).
+STEP_POLL_HOOKS: list = []
+_poll_buf: list = [None]
+_poll_stats = [0, 0, 0.0]  # waits, hook calls, seconds in hooks
 _engram_pool = None
+
+
+def _hashes_polled(cat: torch.Tensor) -> np.ndarray:
+    """cat.cpu() as int64 numpy, running STEP_POLL_HOOKS until the copy has landed."""
+    n = cat.numel()
+    buf = _poll_buf[0]
+    if buf is None or buf.numel() < n or buf.dtype != cat.dtype:
+        buf = _poll_buf[0] = torch.empty(max(n, 4096), dtype=cat.dtype, pin_memory=True)
+    buf[:n].copy_(cat, non_blocking=True)
+    ev = torch.xpu.Event()
+    ev.record()
+    st = _poll_stats
+    st[0] += 1
+    while not ev.query():
+        t = time.perf_counter()
+        for hook in STEP_POLL_HOOKS:
+            hook()
+        st[1] += 1
+        st[2] += time.perf_counter() - t
+        if ev.query():
+            break
+        time.sleep(0.0002)  # lets the reader's completion thread run
+    if st[0] % 2000 == 0:
+        logger.info("Engram hash wait with step-graph polling: %d waits, %.1f hook calls each, "
+                    "%.3f ms in hooks per wait", st[0], st[1] / st[0], 1e3 * st[2] / st[0])
+        st[:] = [0, 0, 0.0]
+    return buf[:n].numpy().astype(np.int64)
 
 
 # VLLM_DS41_ENGRAM_PINNED=1: gather Engram rows into reused pinned host buffers instead of
@@ -319,7 +354,10 @@ def lookup_all(tables: tuple, *args) -> None:
     if _ENGRAM_TIMING:
         import resource
         t0 = time.perf_counter()
-    flat = torch.cat([loc.reshape(-1) for loc in locs]).cpu().numpy().astype(np.int64)
+    if STEP_POLL_HOOKS:
+        flat = _hashes_polled(torch.cat([loc.reshape(-1) for loc in locs]))
+    else:
+        flat = torch.cat([loc.reshape(-1) for loc in locs]).cpu().numpy().astype(np.int64)
     if _ENGRAM_TIMING:
         t1 = time.perf_counter()
         f0 = resource.getrusage(resource.RUSAGE_SELF).ru_majflt
@@ -356,6 +394,8 @@ def lookup_all(tables: tuple, *args) -> None:
         r[:, :c].copy_(v.view(n, c, t.dim).to(r.dtype))
     if _ENGRAM_TIMING:
         _et_note("all tables", len(flat), t0, t1, t2, time.perf_counter(), f1 - f0)
+    for hook in STEP_POST_HOOKS:
+        hook()
 
 
 def engram_table_shards(folder: str) -> set[str]:
