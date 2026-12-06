@@ -36,6 +36,15 @@ if TYPE_CHECKING:
 logger = init_logger(__name__)
 _DEBUG = __import__("os").environ.get("VLLM_DS41_DSPARK_DEBUG") == "1"
 _dbg_n = [0]
+# Reduced draft vocabulary (fix 2, 2026-12-06): VLLM_DS41_DRAFT_VOCAB = file of target token
+# ids ranked by frequency (tools/ds41_draft_vocab.py), VLLM_DS41_DRAFT_VOCAB_N = how many of
+# them the draft may propose (default 32768). The draft head then scores only those: the LM
+# head GEMV reads ~N/V of its rows (requantized to FP8 32x32 blocks, split evenly over the
+# TP ranks, one all-gather), the Markov bias N columns. Draft ids map back to target ids
+# (draft_id_to_target_id / map_draft_to_target), and the speculator scatters the draft logits
+# into target rows for rejection sampling, so the output distribution is unchanged.
+_DRAFT_VOCAB = __import__("os").environ.get("VLLM_DS41_DRAFT_VOCAB", "")
+_DRAFT_VOCAB_N = int(__import__("os").environ.get("VLLM_DS41_DRAFT_VOCAB_N", "32768"))
 
 
 def _dbg(msg, *args):
@@ -184,7 +193,111 @@ class DSparkDeepseekV4ForCausalLM(nn.Module):
         """Only the mtp.* draft blocks are loaded (embedding and LM head come from the target);
         the loader skips everything else before reading it (see _remap)."""
         return not name.startswith("mtp.")
-    draft_id_to_target_id = None
+
+    @property
+    def draft_id_to_target_id(self):
+        """Reduced draft vocabulary: target id - draft id per draft id (the speculator
+        scatters draft logits into target rows with it); None with the full vocabulary."""
+        if not _DRAFT_VOCAB:
+            return None
+        self._sub_build()
+        return self._sub_d2t
+
+    def _sub_build(self) -> None:
+        """Subset head for VLLM_DS41_DRAFT_VOCAB, built once the target's LM head is shared.
+
+        Draft id d = the d-th smallest target id of the subset. The subset's rows sit unevenly
+        in the target head's vocab shards (frequent tokens have low ids: rank 0 holds about
+        half), so they are gathered once (bf16: exact for FP8 x power-of-two scale) and split
+        evenly: rank r scores draft ids [r*P, r*P + P), requantized to FP8 32x32 blocks, and
+        one all-gather of the per-rank logits gives draft-id order. N is rounded up to whole
+        32-row blocks per rank (32768 -> 32832 with TP 3) so no rank pads."""
+        if getattr(self, "_sub_ready", False):
+            return
+        from vllm.distributed import (get_tensor_model_parallel_rank,
+                                      get_tensor_model_parallel_world_size,
+                                      tensor_model_parallel_all_gather)
+
+        from .fp8_gemv import _tune
+
+        lm = self.lm_head
+        V = self.config.vocab_size
+        tp = get_tensor_model_parallel_world_size()
+        rank = get_tensor_model_parallel_rank()
+        ranked, seen = [], set()
+        for v in open(_DRAFT_VOCAB).read().split():
+            i = int(v)
+            if 0 <= i < V and i not in seen:
+                seen.add(i)
+                ranked.append(i)
+        blk_all = 32 * tp
+        n = min(len(ranked), -(-_DRAFT_VOCAB_N // blk_all) * blk_all)
+        ids = torch.tensor(sorted(ranked[:n]), dtype=torch.long)
+        N = ids.numel()
+        P = -(-N // blk_all) * 32  # rows per rank (the last rank pads if N is short)
+        w = lm.weight.data
+        dev = w.device
+        H = w.shape[1]
+        si = lm.shard_indices
+        start, end = si.org_vocab_start_index, si.org_vocab_end_index
+        loc = (ids[(ids >= start) & (ids < end)] - start).to(dev)
+        n_loc = torch.tensor([loc.numel()], dtype=torch.long, device=dev)
+        counts = (tensor_model_parallel_all_gather(n_loc, dim=0) if tp > 1 else n_loc).tolist()
+        assert sum(counts) == N, (counts, N)
+        sc = getattr(lm, "fp8_scales", None)
+        fp8 = w.dtype == torch.float8_e4m3fn
+        assert not fp8 or sc is not None, "FP8 LM head without fp8_scales"
+        off = [sum(counts[:r]) for r in range(tp)]  # draft id of each rank's first local row
+        lo = rank * P
+        mine = torch.zeros(P, H, dtype=torch.bfloat16, device=dev)
+        C = 4096
+        for c0 in range(0, max(counts), C):  # same trip count on every rank (collective)
+            li = loc[c0: c0 + C]
+            part = torch.zeros(C, H, dtype=torch.bfloat16, device=dev)
+            if li.numel():
+                rows = w[li].float()
+                if fp8:  # the target head's 32x32 block scales
+                    rs = sc[torch.div(li, 32, rounding_mode="floor")]
+                    rows = (rows.view(-1, H // 32, 32) * rs[:, :, None]).view(-1, H)
+                part[: li.numel()] = rows.to(torch.bfloat16)
+                del rows
+            g = tensor_model_parallel_all_gather(part, dim=0) if tp > 1 else part  # [tp*C, H]
+            for r in range(tp):
+                k = min(C, max(0, counts[r] - c0))  # rank r's valid rows in this chunk
+                d0 = off[r] + c0                     # their draft ids: d0 .. d0 + k - 1
+                a, b = max(d0, lo), min(d0 + k, lo + P)
+                if a < b:
+                    mine[a - lo: b - lo] = g[r * C + (a - d0): r * C + (b - d0)]
+            del g, part
+        qs, ss = [], []
+        for r0 in range(0, P, 2048):
+            bb = mine[r0: r0 + 2048].float()
+            bb = bb.view(bb.shape[0] // 32, 32, H // 32, 32)
+            e = torch.ceil(torch.log2(bb.abs().amax(dim=(1, 3)).clamp(min=1e-30) / 448.0)
+                           ).clamp(-127, 127)
+            qs.append((bb / torch.exp2(e)[:, None, :, None]).clamp(-448, 448)
+                      .to(torch.float8_e4m3fn).view(-1, H))
+            ss.append(torch.exp2(e))
+        del mine, bb
+        self._sub_w = torch.cat(qs, 0)
+        self._sub_s = torch.cat(ss, 0).contiguous()
+        del qs, ss
+        torch.accelerator.empty_cache()
+        self._sub_cfg = _tune(self._sub_w, self._sub_s)
+        self._sub_tp = tp
+        self._sub_n = N
+        self._sub_ids = ids.to(dev)                             # draft id -> target id
+        self._sub_d2t = (ids - torch.arange(N, dtype=torch.long)).to(dev)
+        mw = self.model.markov_head.markov_w2.weight.data
+        self._sub_m = mw[self._sub_ids].contiguous()            # [N, rank] Markov rows
+        self._sub_ready = True
+        logger.info("DSpark XPU: reduced draft vocabulary, %d of %d tokens from %s; %d rows per "
+                    "rank (target shard held %s); LM head %.0f MiB -> %.0f MiB per rank, Markov "
+                    "%.0f MiB -> %.0f MiB", N, V, _DRAFT_VOCAB, P, counts,
+                    w.numel() * w.element_size() / 2**20,
+                    (self._sub_w.numel() + self._sub_s.numel() * 4) / 2**20,
+                    mw.numel() * mw.element_size() / 2**20,
+                    self._sub_m.numel() * self._sub_m.element_size() / 2**20)
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = "") -> None:
         super().__init__()
@@ -227,16 +340,35 @@ class DSparkDeepseekV4ForCausalLM(nn.Module):
         return logits
 
     def compute_draft_logits(self, hidden_states):
-        return self.compute_logits(hidden_states)
+        if not _DRAFT_VOCAB:
+            return self.compute_logits(hidden_states)
+        from vllm.distributed import tensor_model_parallel_all_gather
+
+        from .fp8_gemv import _launch
+
+        self._sub_build()
+        x = self.model.norm(hidden_states)
+        x2 = x.reshape(-1, x.shape[-1]).to(torch.bfloat16).contiguous()
+        bn, bk, kp, nw = self._sub_cfg
+        loc = _launch(x2.view(x2.shape[0], 1, -1), self._sub_w, self._sub_s, 1, torch.bfloat16,
+                      bn, bk, kp, nw).reshape(x2.shape[0], -1)
+        g = tensor_model_parallel_all_gather(loc, dim=-1) if self._sub_tp > 1 else loc
+        return g if g.shape[1] == self._sub_n else g[:, : self._sub_n].contiguous()
 
     def map_draft_to_target(self, draft_ids):
-        return draft_ids
+        if not _DRAFT_VOCAB:
+            return draft_ids
+        return self._sub_ids.index_select(0, draft_ids.reshape(-1).long()).view(
+            draft_ids.shape).to(draft_ids.dtype)
 
     def markov_embed(self, token_ids):
         return self.model.markov_head.embed(token_ids)
 
     def markov_bias(self, markov_embed):
-        return self.model.markov_head.bias(markov_embed, self.logits_processor)
+        if not _DRAFT_VOCAB:
+            return self.model.markov_head.bias(markov_embed, self.logits_processor)
+        self._sub_build()
+        return torch.nn.functional.linear(markov_embed.to(self._sub_m.dtype), self._sub_m)
 
     def compute_confidence(self, head_hidden, markov_embed):
         assert self.model.confidence_head is not None

@@ -161,8 +161,8 @@ class DSparkSpeculator(DFlashSpeculator):
         # Reduced draft vocab: probabilistic rejection sampling indexes draft
         # logits by target id, so precompute the draft->target column map and a
         # scratch buffer to scatter logits into target vocab before sampling.
-        if self.use_draft_logits and model.draft_id_to_target_id is not None:
-            d2t = model.draft_id_to_target_id
+        d2t = model.draft_id_to_target_id  # read once in every mode (may build a subset head)
+        if self.use_draft_logits and d2t is not None:
             self._d2t_scatter_index = (
                 torch.arange(d2t.shape[0], device=d2t.device) + d2t
             )
