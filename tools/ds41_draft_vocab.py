@@ -12,8 +12,14 @@ merge order), puts every added/special token first, and writes the ranked ids, o
 Prints the coverage of the top N on held-out text.
 
 usage: ds41_draft_vocab.py <tokenizer.json> <out.txt> [--base DIR] [--answers GLOB]
-         [--held-out 0.1] [--max-mb 200]
+         [--held-out 0.1] [--max-mb 200] [--ascii-first]
 --base: folder holding the source trees (default ~/src; SOURCES below names them under it).
+--ascii-first: after the added tokens, every token that decodes to pure ASCII (English, code),
+  then the non-ASCII tokens the corpus saw, then the rest; prints the N that covers those. A
+  frequency cut alone (2026-12-06: N 32768) missed 2-5% of the model's own English prose and
+  reasoning (topic words like " RSA", " cipher" rank low in a code-heavy corpus), which cost
+  about as much draft acceptance as the smaller head saved. Production uses --ascii-first with
+  N = added + ASCII + seen non-ASCII (74275 with this tokenizer and corpus).
 """
 import argparse
 import glob
@@ -33,6 +39,7 @@ ap.add_argument("--max-file-kb", type=int, default=400)
 ap.add_argument("--max-mb", type=float, default=200, help="cap on text read per source")
 ap.add_argument("--base", default=os.path.expanduser("~/src"))
 ap.add_argument("--answers", default=os.path.expanduser("~/bench/streamexp/results/gsm_*.json"))
+ap.add_argument("--ascii-first", action="store_true")
 a = ap.parse_args()
 
 B = a.base
@@ -98,13 +105,27 @@ held["answers"] = hc
 print(f"answers: {len(ans)} model outputs", flush=True)
 
 special = sorted({t.id if hasattr(t, "id") else i for i, t in tok.get_added_tokens_decoder().items()})
+sp = set(special)
 rank = sorted(range(V), key=lambda i: (-train.get(i, 0), i))
-order = special + [i for i in rank if i not in set(special)]
+order = special + [i for i in rank if i not in sp]
+if a.ascii_first:
+    def is_ascii(i):
+        s = tok.decode([i], skip_special_tokens=False)
+        return bool(s) and s.isascii() and "�" not in s
+
+    asc = [i for i in order if i not in sp and is_ascii(i)]
+    aset = set(asc)
+    seen_other = [i for i in order if i not in sp and i not in aset and train.get(i, 0)]
+    oset = set(seen_other)
+    order = special + asc + seen_other + [i for i in order if i not in sp and i not in aset
+                                          and i not in oset]
+    print(f"--ascii-first: {len(special)} added + {len(asc)} ASCII + {len(seen_other)} seen "
+          f"non-ASCII = N {len(special) + len(asc) + len(seen_other)}")
 with open(a.out, "w") as f:
     f.write("\n".join(map(str, order)) + "\n")
 print(f"vocab {V}, {len(special)} added tokens first, {sum(1 for v in train.values() if v)} seen; "
       f"wrote {a.out}")
-for n in (16384, 24576, 32768, 49152, 65536):
+for n in (16384, 24576, 32768, 49152, 65536, 74275):
     top = set(order[:n])
     cov = ", ".join(f"{k} {100 * sum(v for i, v in c.items() if i in top) / max(sum(c.values()), 1):.2f}%"
                     for k, c in held.items())
