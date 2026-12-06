@@ -33,6 +33,10 @@ logger = init_logger(__name__)
 _READ_THREADS = int(os.environ.get("VLLM_QWEN4_EXP_PLE_THREADS", "32"))
 # Steps with fewer read runs than this stay serial (decode: a few dozen rows).
 _PARALLEL_MIN_RUNS = int(os.environ.get("VLLM_QWEN4_EXP_PLE_PARALLEL_MIN", "64"))
+# Reads of at least this many rows go through C threads (ple_native.py) instead of the
+# Python thread pool; 0 turns that off. Threads: VLLM_QWEN4_EXP_PLE_NATIVE_THREADS.
+_NATIVE_MIN = int(os.environ.get("VLLM_QWEN4_EXP_PLE_NATIVE", "64"))
+_NATIVE_THREADS = int(os.environ.get("VLLM_QWEN4_EXP_PLE_NATIVE_THREADS", "64"))
 # "random" disables kernel read-ahead on the table files (rows are scattered).
 _FADVISE = os.environ.get("VLLM_QWEN4_EXP_PLE_FADVISE", "")
 # How a step's rows reach the device buffer:
@@ -141,9 +145,16 @@ class PLETableFiles:
             raise ValueError(f"FP8 PLE table in {table_dir} has no weight_scale")
         self.scale = 1.0 if scale is None else scale
         self._pool: ThreadPoolExecutor | None = None
+        self._fds_np = np.asarray(self._fds, dtype=np.int32)
+        self._bases_np = np.asarray(self._bases, dtype=np.int64)
+        self._native = False
+        if _NATIVE_MIN > 0:
+            from . import ple_native
+
+            self._native = ple_native.available()
         logger.info(
             "PLE table on disk: %s, %d rows x %d, %s, %d shards, scale %.6g, "
-            "%d read threads",
+            "%d read threads, native reader %s",
             table_dir,
             self.num_rows,
             row_dim,
@@ -151,6 +162,7 @@ class PLETableFiles:
             len(shards),
             self.scale,
             _READ_THREADS,
+            f"for >= {_NATIVE_MIN} rows, {_NATIVE_THREADS} threads" if self._native else "off",
         )
 
     def decode(self, raw: torch.Tensor) -> torch.Tensor:
@@ -186,6 +198,12 @@ class PLETableFiles:
         idx = ids.numpy()
         shard = idx // self.shard_size
         local = idx - shard * self.shard_size
+        if self._native and n >= _NATIVE_MIN and rows.flags.c_contiguous:
+            from . import ple_native
+
+            ple_native.gather(self._fds_np, self._bases_np, shard, local,
+                              self.row_bytes, rows, _NATIVE_THREADS)
+            return out
         new_run = np.ones(n, dtype=bool)
         new_run[1:] = (shard[1:] != shard[:-1]) | (local[1:] != local[:-1] + 1)
         starts = np.flatnonzero(new_run)
