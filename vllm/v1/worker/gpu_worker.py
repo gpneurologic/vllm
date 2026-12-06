@@ -141,6 +141,53 @@ from .utils import request_memory
 
 logger = init_logger(__name__)
 
+# VLLM_STEP_PROFILE_DIR: profile a few engine steps on rank 0 from the thread that launches the
+# kernels (vLLM's /start_profile path hangs the XPU workers: the profiler is started from another
+# thread). Create <dir>/trigger holding the number of steps (default 40); the next steps are
+# recorded (CPU + XPU, shapes, Python stacks), then <dir>/trace-<time>.json is written and the trigger
+# file is removed.
+_STEP_PROF_DIR = os.environ.get("VLLM_STEP_PROFILE_DIR", "")
+_step_prof: dict = {"p": None, "left": 0}
+
+
+def _step_prof_tick(rank: int) -> None:
+    if rank != 0:
+        return
+    st = _step_prof
+    if st["p"] is None:
+        trig = os.path.join(_STEP_PROF_DIR, "trigger")
+        if not os.path.exists(trig):
+            return
+        try:
+            n = int(open(trig).read().strip() or 40)
+        except ValueError:
+            n = 40
+        from torch.profiler import ProfilerActivity, profile
+
+        torch.xpu.synchronize()
+        p = profile(activities=[ProfilerActivity.CPU, ProfilerActivity.XPU],
+                    record_shapes=True, with_stack=True)
+        p.__enter__()
+        st.update(p=p, left=n, n=n, t=time.perf_counter())
+        os.remove(trig)
+        logger.info("step profile: recording %d steps", n)
+        return
+    st["left"] -= 1
+    if st["left"] > 0:
+        return
+    torch.xpu.synchronize()
+    wall = time.perf_counter() - st["t"]
+    p = st["p"]
+    st["p"] = None
+    p.__exit__(None, None, None)
+    tag = time.strftime("%H%M%S")
+    # Trace only: key_averages() over a stack trace needs several GB of host memory (the
+    # worker was OOM-killed after 40 eager steps); kernel tables are made offline.
+    p.export_chrome_trace(os.path.join(_STEP_PROF_DIR, f"trace-{tag}.json"))
+    logger.info("step profile: %d steps, wall %.2f ms per step, saved %s", st["n"],
+                wall / st["n"] * 1e3, tag)
+    del p
+
 
 def _min_across_ranks(value: int) -> int:
     """Minimum of value over the world group: every rank of this engine and of
@@ -1528,6 +1575,8 @@ class Worker(WorkerBase):
                 comm_postprocess=comm_postprocess,
             )
 
+        if _STEP_PROF_DIR:
+            _step_prof_tick(self.rank)
         with self.annotate_profile(scheduler_output):
             output = self.model_runner.execute_model(
                 scheduler_output, intermediate_tensors
