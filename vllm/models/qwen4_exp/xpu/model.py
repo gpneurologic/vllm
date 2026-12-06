@@ -88,6 +88,11 @@ from .qsa import Qwen4ExpQSAAttention
 # Transformers v5.18 renamed `qwen_sparse_attention` to `indexed_attention`
 # TODO: Delete qwen_... once Transformers 5.18.0 is the minimum required version.
 logger = init_logger(__name__)
+# Debug: VLLM_QWEN4_LAYER_SUMS=<min tokens> logs, for eager steps with at least that many tokens,
+# sum and abs-sum of the last token's attention and MoE outputs per layer (TP rank 0), to find
+# where two identical requests start to differ.
+_LAYER_SUMS = int(os.environ.get("VLLM_QWEN4_LAYER_SUMS", "0") or 0)
+_LS: list = []
 
 _QSA_LAYER_TYPES = ("qwen_sparse_attention", "indexed_attention")
 
@@ -641,6 +646,8 @@ class Qwen4ExpDecoderLayer(nn.Module):
         if self.use_hc_sequence_parallel:
             # Positions retain the full token axis for both text and MRoPE inputs.
             block_input = sp_all_gather(block_input)[: positions.shape[-1]]
+        if _LAYER_SUMS and self.layer_idx <= 1:
+            self._lsums_in = block_input[-positions.shape[-1]:].detach().clone() if False else block_input.detach().clone()
         if self.layer_type == "linear_attention":
             if "linear" in _ABLATE:
                 attn_out = torch.zeros_like(block_input)
@@ -678,6 +685,16 @@ class Qwen4ExpDecoderLayer(nn.Module):
                 mlp_out = (
                     sp_reduce_scatter(mlp_out) if reduce_output else sp_shard(mlp_out)
                 )
+        if (_LAYER_SUMS and positions.shape[-1] >= _LAYER_SUMS
+                and not torch.xpu.is_current_stream_capturing()):
+            a = attn_out[-1].float()
+            m = mlp_out[-1].float()
+            _LS.append((self.layer_idx, self.layer_type[:3], a.sum().item(), a.abs().sum().item(),
+                        m.sum().item(), m.abs().sum().item()))
+            if self.layer_idx <= 1:
+                bi = self._lsums_in
+                _LS.append((self.layer_idx, "IN", float(bi.float().sum()), float(bi.float().abs().sum()),
+                            float(bi.float().pow(2).sum()), float(bi.float().abs().max())))
         return hidden_states, mlp_out, injection
 
 
@@ -913,6 +930,14 @@ class Qwen4ExpModel(nn.Module):
                 )
             return IntermediateTensors({"hidden_states": hidden_states})
 
+        if _LS:
+            from vllm.distributed import get_tensor_model_parallel_rank
+            if get_tensor_model_parallel_rank() == 0:
+                logger.info("LSUMS tokens %d last pos %d: %s", positions.shape[-1],
+                            int(positions.reshape(-1)[-1]),
+                            " ".join(f"{i}{t}:{a:.6g}/{aa:.6g}|{m:.6g}/{ma:.6g}"
+                                     for i, t, a, aa, m, ma in _LS))
+            _LS.clear()
         # The final mixer consumes the last pending combine and returns both
         # the sampled single stream and the materialized multi-stream state.
         final_mixer = self.hyper_connection_mixer
@@ -1237,6 +1262,28 @@ class Qwen4ExpForCausalLM(
         return loaded
 
 
+
+def _expert_digest(model: nn.Module) -> None:
+    """Debug (VLLM_QWEN4_EXPERT_DIGEST=1): per-layer digest of the loaded routed-expert
+    parameters (byte sums per local expert, position-weighted), to compare loaders."""
+    import re as _re
+
+    per_layer: dict[int, int] = {}
+    pi = 0
+    for name, p in model.named_parameters():
+        if ".experts." not in name or p.dim() < 2:
+            continue
+        m = _re.search(r"layers\.(\d+)\.", name)
+        layer = int(m.group(1)) if m else -1
+        pi += 1
+        d = per_layer.get(layer, 0)
+        for e in range(p.shape[0]):
+            v = int(p.data[e].contiguous().view(torch.uint8).sum(dtype=torch.int64))
+            d = (d + v * (e + 1) * pi) % (1 << 61)
+        per_layer[layer] = d
+    logger.info("EXPERT DIGEST %s", " ".join(f"{k}:{v:x}" for k, v in sorted(per_layer.items())))
+
+
 class Qwen4ExpProcessingInfo(Qwen3VLProcessingInfo):
     def get_hf_config(self) -> Qwen4ExpConfig:
         return self.ctx.get_hf_config(Qwen4ExpConfig)
@@ -1491,6 +1538,8 @@ class Qwen4ExpForConditionalGeneration(
             ignore_unexpected_suffixes=_QWEN4_EXP_IGNORED_MISSING_SUFFIXES.copy(),
         )
         loaded = loader.load_weights(weights, mapper=mapper)
+        if os.environ.get("VLLM_QWEN4_EXPERT_DIGEST") == "1":
+            _expert_digest(self)
         _maybe_lm_head_fp8(self)
         _maybe_hc_fp8(self)
         _maybe_vision_int8(self)

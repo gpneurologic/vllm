@@ -230,6 +230,30 @@ def _gdn_attention_core_xpu_impl(
         self.conv1d.weight.size(0), self.conv1d.weight.size(2)
     )
 
+    _dbg = (__import__("os").environ.get("VLLM_DBG_MAMBA") == "1" and num_prefills > 0
+            and self.prefix.endswith("layers.0.linear_attn")
+            and non_spec_state_indices_tensor is not None)
+    _zero = __import__("os").environ.get("VLLM_DBG_GDN_ZERO", "")
+    if _zero:
+        # Debug: zero the conv/ssm state of rows that start without an initial state
+        # (fresh requests), and with "2" also the output buffer, before the kernel.
+        if (has_initial_state is not None and non_spec_state_indices_tensor is not None
+                and num_prefills > 0):
+            _hi = has_initial_state.to(torch.bool).reshape(-1)
+            _rows = non_spec_state_indices_tensor
+            _rows = _rows[_rows.shape[0] - _hi.numel():] if _rows.shape[0] >= _hi.numel() else None
+            if _rows is not None:
+                _sel = _rows[~_hi].reshape(-1).to(torch.long)
+                _sel = _sel[_sel >= 0]
+                if _sel.numel():
+                    self.kv_cache[0][_sel] = 0
+                    self.kv_cache[1][_sel] = 0
+        if _zero == "2":
+            core_attn_out.zero_()
+    if _dbg:
+        _ids = non_spec_state_indices_tensor.tolist()
+        _hi = has_initial_state.tolist() if has_initial_state is not None else None
+        _b = [round(float(self.kv_cache[1][i].float().abs().sum()), 3) if i >= 0 else None for i in _ids]
     torch.ops._xpu_C.gdn_attention(
         core_attn_out,
         z,
@@ -261,6 +285,13 @@ def _gdn_attention_core_xpu_impl(
         tp_size=self.tp_size,
         reorder_input=not self.gqa_interleaved_layout,
     )
+    if _dbg:
+        _a = [round(float(self.kv_cache[1][i].float().abs().sum()), 3) if i >= 0 else None for i in _ids]
+        from vllm.logger import init_logger as _il
+        _il(__name__).info("DBGMAMBA gdn L0: prefills %d decodes %d qsl %s state ids %s has_init %s "
+                           "ssm abs-sum before %s after %s", num_prefills, num_decodes,
+                           non_spec_query_start_loc.tolist() if non_spec_query_start_loc is not None
+                           else None, _ids, _hi, _b, _a)
 
 
 def _xpu_ops_deepseek_scaling_rope_impl(

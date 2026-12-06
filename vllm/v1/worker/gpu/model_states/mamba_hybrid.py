@@ -38,6 +38,10 @@ from vllm.v1.worker.mamba_utils import (
 )
 from vllm.v1.worker.replayssm_utils import initialize_replayssm_ring_trackers
 from vllm.v1.worker.utils import AttentionGroup
+import os as _os
+_DBG_MAMBA = _os.environ.get("VLLM_DBG_MAMBA") == "1"
+from vllm.logger import init_logger as _il
+logger = _il(__name__)
 
 
 @dataclass
@@ -198,6 +202,10 @@ class MambaHybridModelState(DefaultModelState):
         # scheduling.
         block = 256
         grid = (triton.cdiv(num_reqs, block),)
+        _dbg = _DBG_MAMBA and int(input_batch.query_start_loc[num_reqs]) > 64
+        if _dbg:
+            _im = input_batch.idx_mapping[:num_reqs].tolist()
+            _st0 = [int(self._mamba_state_idx_gpu[i]) if i >= 0 else None for i in _im]
         preprocess_mamba_align_fused_kernel[grid](
             input_batch.idx_mapping,
             self._mamba_state_idx_gpu,
@@ -225,6 +233,13 @@ class MambaHybridModelState(DefaultModelState):
             self._mamba_src_off_gpu,
             input_batch.idx_mapping,
         )
+        if _dbg:
+            _q = input_batch.query_start_loc[: num_reqs + 1].tolist()
+            _nc = num_computed_tokens[:num_reqs].tolist()
+            _src = [int(self._mamba_src_col_gpu[i]) if i >= 0 else None for i in _im]
+            _st1 = [int(self._mamba_state_idx_gpu[i]) if i >= 0 else None for i in _im]
+            logger.info("DBGMAMBA align: reqs %s q %s computed %s state_idx %s -> %s src_col %s",
+                        _im, [_q[i + 1] - _q[i] for i in range(num_reqs)], _nc, _st0, _st1, _src)
 
     def prepare_attn(
         self,

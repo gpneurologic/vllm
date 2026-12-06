@@ -37,6 +37,17 @@ def __getattr__(name: str) -> Any:
                 Qwen4ExpForConditionalGeneration,
             )
             from .xpu.mtp import Qwen4ExpMTP  # type: ignore[assignment]
+            import os
+
+            if os.environ.get("VLLM_LOOPED_CKPT", "").strip():
+                # The looped (recurrent-depth) model with that adapter, see
+                # xpu/looped.py. Unset: the stock classes, nothing else imported.
+                from .xpu import looped
+
+                Qwen4ExpForCausalLM = looped.LoopedQwen4ExpForCausalLM  # type: ignore[misc]
+                Qwen4ExpForConditionalGeneration = (  # type: ignore[misc]
+                    looped.LoopedQwen4ExpForConditionalGeneration
+                )
         elif current_platform.is_rocm():
             from .amd.model import (
                 Qwen4ExpForCausalLM,

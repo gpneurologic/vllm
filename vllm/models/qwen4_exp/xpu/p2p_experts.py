@@ -211,6 +211,11 @@ def p2p_expert_weights(model: torch.nn.Module, model_dir: str) -> Iterator[tuple
 
     drive_of = {i: bdf for bdf, order in by_drive.items() for i in order}
     n_tensors = 0
+    # Debug: VLLM_QWEN4_P2P_VERIFY=1 copies every expert tensor out of its staging slot the way
+    # the loader does (a device copy) and compares it with a plain file read.
+    verify = os.environ.get("VLLM_QWEN4_P2P_VERIFY") == "1"
+    vfds: dict[str, int] = {}
+    vstat = {"tensors": 0, "bad": 0, "bad_bytes": 0, "names": []}
     try:
         for i, (path, off, length, tensors, _need) in enumerate(reads):
             done[i].wait()
@@ -224,6 +229,19 @@ def p2p_expert_weights(model: torch.nn.Module, model_dir: str) -> Iterator[tuple
                 b = raw[base + o: base + o + nbytes]
                 if (base + o) % dtype.itemsize:
                     b = b.clone()
+                if verify:
+                    if path not in vfds:
+                        vfds[path] = os.open(path, os.O_RDONLY | os.O_CLOEXEC)
+                    want = os.pread(vfds[path], nbytes, off + o)
+                    got = b.clone().cpu().numpy().tobytes()
+                    vstat["tensors"] += 1
+                    if got != want:
+                        import numpy as _np
+                        nb = int((_np.frombuffer(got, _np.uint8) != _np.frombuffer(want, _np.uint8)).sum())
+                        vstat["bad"] += 1
+                        vstat["bad_bytes"] += nb
+                        if len(vstat["names"]) < 8:
+                            vstat["names"].append(f"{name} ({nb} of {nbytes} bytes, slot {s})")
                 yield name, b.view(dtype).view(shape)
                 n_tensors += 1
             # the loaders have issued their copies for this slot's tensors
@@ -243,6 +261,11 @@ def p2p_expert_weights(model: torch.nn.Module, model_dir: str) -> Iterator[tuple
             os.close(fd)
         for buf in bufs.values():
             buf.close()
+    if verify:
+        for fd in vfds.values():
+            os.close(fd)
+        logger.info("P2P expert verify: %d tensors checked, %d differ from the file (%d bytes); "
+                    "first: %s", vstat["tensors"], vstat["bad"], vstat["bad_bytes"], vstat["names"])
     dt = time.perf_counter() - t0
     logger.info("P2P expert load: %d tensors, %.2f GiB in %d reads from %d drive(s) in %.2f s "
                 "(%.1f GB/s)", n_tensors, total / 2**30, len(reads), len(by_drive), dt,
