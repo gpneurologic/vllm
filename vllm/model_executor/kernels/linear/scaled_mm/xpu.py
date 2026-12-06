@@ -2,6 +2,7 @@
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
 import math
+import os
 from collections.abc import Sequence
 
 import torch
@@ -200,7 +201,17 @@ class XPUW8A16FP8LinearKernel(FP8ScaledMMLinearKernel):
         pass
 
 
+# Block-FP8 weights with 16-bit activations (VLLM_XPU_FP8_BLOCK_W8A16=1, default): oneDNN
+# fp8_gemm_w8a16 takes the block scales ([k_blocks, n_groups]) as weight group scales, so
+# the activations are no longer quantized to FP8 per 128-group first. On a B70 (Qwen4Exp
+# attention shapes) 4-6x faster for decode batches and 2.1-2.6x for 2k-8k-token prefill
+# chunks, and closer to the exact product (rel. error 3.7e-3 vs 2.6e-2).
+_W8A16 = os.environ.get("VLLM_XPU_FP8_BLOCK_W8A16", "1") == "1"
+
+
 class XPUFp8BlockScaledMMKernel(Fp8BlockScaledMMLinearKernel):
+    apply_input_quant = not _W8A16
+
     @classmethod
     def is_supported(
         cls, compute_capability: int | None = None
@@ -285,6 +296,9 @@ class XPUFp8BlockScaledMMKernel(Fp8BlockScaledMMLinearKernel):
         # B is [N, K]; .t() gives [K, N] view (no copy).
         # Bs is stored as [n_blocks, k_blocks] view; .t() recovers the
         # contiguous [k_blocks, n_blocks] buffer that oneDNN expects.
+        if _W8A16:
+            # A is the 16-bit input here (apply_input_quant is off)
+            return torch.ops._xpu_C.fp8_gemm_w8a16(A, B.t(), Bs.t(), None)
         return torch.ops._xpu_C.fp8_gemm(
             A,
             B.t(),
