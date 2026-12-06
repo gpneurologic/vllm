@@ -546,42 +546,90 @@ class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts)
         if not hasattr(self, "_draft_ids_np"):
             yield from weights
             return
-        dtype = self.vllm_config.model_config.dtype
         for name, weight in weights:
             if name == "lm_head.weight" and self._draft_weight is None:
-                dev = next(self.model.parameters()).device
-                rows = weight.index_select(0, self._draft_ids_local.to(weight.device))
-                w = rows.to(device=dev, dtype=dtype).contiguous()
-                head_fmt = os.environ.get("VLLM_MTP_DRAFT_HEAD", "").lower()
-                if head_fmt == "fp8":
-                    from vllm.model_executor.layers.quantization.xpu_fp8_weight_only import (  # noqa: E501
-                        quantize_rows_fp8,
-                    )
-
-                    w, self._draft_scale = quantize_rows_fp8(w)
-                elif head_fmt == "int4":
-                    from vllm.model_executor.layers.quantization.xpu_int4_weight_only import (  # noqa: E501
-                        quantize_int4,
-                    )
-
-                    w, self._draft_scale = quantize_int4(w)
-                    self._draft_int4 = True
-                self._draft_weight = w
-                self._draft_ids_all = self._draft_ids_all.to(dev)
-                self._draft_ids_local = self._draft_ids_local.to(dev)
-                logger.info(
-                    "MTP draft head: %d rows x %d per rank (%s, %.0f MiB) instead of "
-                    "the full lm_head",
-                    w.shape[0],
-                    w.shape[1],
-                    "int4"
-                    if getattr(self, "_draft_int4", False)
-                    else "fp8"
-                    if self._draft_scale is not None
-                    else str(w.dtype),
-                    w.numel() * w.element_size() / 2**20,
-                )
+                self._draft_install(weight.index_select(0, self._draft_ids_local.to(weight.device)))
             yield name, weight
+
+    def _draft_vocab_capture_gptq(
+        self, weights: Iterable[tuple[str, torch.Tensor]]
+    ) -> Iterable[tuple[str, torch.Tensor]]:
+        """Take the GPTQ-packed lm_head (qweight/qzeros/scales[/g_idx]) out of the stream and
+        dequantize only this rank's draft rows from it. The full head is not loaded here: the
+        drafter uses the target's lm_head."""
+        if not hasattr(self, "_draft_ids_np"):
+            yield from weights
+            return
+        parts: dict[str, torch.Tensor] = {}
+        for name, w in weights:
+            if name.startswith("lm_head.") and name != "lm_head.weight":
+                parts[name.removeprefix("lm_head.")] = w
+                continue
+            yield name, w
+        if self._draft_weight is not None or not {"qweight", "qzeros", "scales"} <= parts.keys():
+            return
+        qweight, qzeros, scales = parts["qweight"], parts["qzeros"], parts["scales"]
+        group_size = getattr(self.quant_config, "group_size", 128)
+        out_f = scales.shape[1]
+        per_word = out_f // qzeros.shape[1]
+        bits = 32 // per_word
+        mask = (1 << bits) - 1
+        in_f = qweight.shape[0] * per_word
+        shifts = torch.arange(per_word, dtype=torch.int32) * bits
+        zeros = ((qzeros.unsqueeze(-1) >> shifts) & mask).reshape(qzeros.shape[0], -1)
+        if bool((zeros == (1 << (bits - 1)) - 1).all()):
+            zeros = zeros + 1  # legacy AutoGPTQ packing stores zero - 1
+        ids = torch.from_numpy(self._draft_ids_np)
+        qw = qweight.index_select(1, ids)  # [in_f / per_word, R]
+        z = zeros.index_select(1, ids)  # [groups, R]
+        sc = scales.index_select(1, ids).float()  # [groups, R]
+        g_idx = parts.get("g_idx")
+        out = torch.empty(len(ids), in_f, dtype=torch.bfloat16)
+        rows_per_step = max(1, group_size // per_word)
+        for start in range(0, qw.shape[0], rows_per_step):
+            packed = qw[start : start + rows_per_step]
+            ints = ((packed.unsqueeze(1) >> shifts.view(1, -1, 1)) & mask).reshape(-1, len(ids))
+            col0 = start * per_word
+            if g_idx is not None:
+                groups = g_idx[col0 : col0 + ints.shape[0]].long()
+                zz, ss = z[groups], sc[groups]
+            else:
+                zz, ss = z[col0 // group_size], sc[col0 // group_size]
+            out[:, col0 : col0 + ints.shape[0]] = ((ints - zz).float() * ss).t().to(torch.bfloat16)
+        self._draft_install(out)
+
+    def _draft_install(self, rows: torch.Tensor) -> None:
+        """Move this rank's draft rows [R, hidden] to the device in the draft head format."""
+        dev = next(self.model.parameters()).device
+        w = rows.to(device=dev, dtype=self.vllm_config.model_config.dtype).contiguous()
+        head_fmt = os.environ.get("VLLM_MTP_DRAFT_HEAD", "").lower()
+        if head_fmt == "fp8":
+            from vllm.model_executor.layers.quantization.xpu_fp8_weight_only import (
+                quantize_rows_fp8,
+            )
+
+            w, self._draft_scale = quantize_rows_fp8(w)
+        elif head_fmt == "int4":
+            from vllm.model_executor.layers.quantization.xpu_int4_weight_only import (
+                quantize_int4,
+            )
+
+            w, self._draft_scale = quantize_int4(w)
+            self._draft_int4 = True
+        self._draft_weight = w
+        self._draft_ids_all = self._draft_ids_all.to(dev)
+        self._draft_ids_local = self._draft_ids_local.to(dev)
+        logger.info(
+            "MTP draft head: %d rows x %d per rank (%s, %.0f MiB) instead of the full lm_head",
+            w.shape[0],
+            w.shape[1],
+            "int4"
+            if getattr(self, "_draft_int4", False)
+            else "fp8"
+            if self._draft_scale is not None
+            else str(w.dtype),
+            w.numel() * w.element_size() / 2**20,
+        )
 
     def _draft_local(self, hidden_states: torch.Tensor) -> torch.Tensor:
         w = self._draft_weight
@@ -629,7 +677,11 @@ class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts)
 
     def is_unused_checkpoint_weight(self, name: str) -> bool:
         """The draft model loads only the mtp.* tensors (all in one shard of the checkpoint), so
-        the loader can skip every other shard instead of reading the whole checkpoint again."""
+        the loader can skip every other shard instead of reading the whole checkpoint again.
+        With a reduced draft vocabulary it also reads lm_head.* (the draft rows come from it;
+        without them the draft silently scored the full 248k-row head)."""
+        if name.startswith("lm_head.") and hasattr(self, "_draft_ids_np"):
+            return False
         return not name.startswith("mtp.")
 
     def load_weights(self, weights: Iterable[tuple[str, torch.Tensor]]) -> set[str]:
@@ -650,6 +702,7 @@ class Qwen4ExpMTP(nn.Module, SupportsHCSP, SupportsPP, Qwen4ExpMixtureOfExperts)
         # Hybrid AutoRound checkpoints: see the same handling in model.py.
         if not is_fp8_quant_config(self.quant_config):
             remapped = _dequantize_hybrid_block_fp8(remapped)
+        remapped = self._draft_vocab_capture_gptq(remapped)
         lm_head = getattr(self, "lm_head", None)
         if not hasattr(lm_head, "qweight"):
             remapped = _dequantize_gptq_lm_head(
