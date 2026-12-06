@@ -124,6 +124,11 @@ _DROP_PAIRS = float(os.environ.get("VLLM_DS41_DROP_PAIRS", "0") or 0)
 # than this share of its token's routing weight (default 0 = full skip; 0.15 gave no quality gain);
 # heavier misses are read as before. 0 = skip every miss (full skip: -2 points GSM8K/500).
 _SKIP_MAX_FRAC = float(os.environ.get("VLLM_DS41_SKIP_MAX_FRAC", "0") or 0)
+# Step mode only: VLLM_DS41_STEP_HEAVY=f (default 0 = off) reads a miss that carries >= f of a
+# token's routing weight before the layer ends (a top-up pass adds its pairs) instead of
+# skipping it; lighter misses stay skipped. Costs one host wait per MoE layer (stream.py
+# heavy_check / heavy_wait). Values above 1 only measure that wait (nothing is read).
+_STEP_HEAVY = float(os.environ.get("VLLM_DS41_STEP_HEAVY", "0") or 0)
 # Test only (plan Stage 0a): VLLM_DS41_NOWAIT=1 makes streamed decode launch its kernels on the
 # slot table and return: no routing sync, no reads, no installs (cache frozen after prefill).
 # Upper bound for removing the per-layer host waits; output quality is not meaningful.
@@ -655,6 +660,9 @@ class XpuOffloadMoE(nn.Module):
             # read in the background (stream.py "step mode").
             ta = time.perf_counter()
             cache.step_layer()
+            # VLLM_DS41_STEP_HEAVY: miss shares go to the host ahead of the expert kernels
+            hv = (cache.heavy_check(self.layer_id, idx, w, self.e_start, self.n_local)
+                  if _STEP_HEAVY > 0 else None)
             tb = time.perf_counter()
             if _DEC_GRAPH:
                 _decode_graphed(decode, self.layer_id, x, idx, w, out, cache.pool,
@@ -664,6 +672,11 @@ class XpuOffloadMoE(nn.Module):
                        self.swiglu_limit)
             tc = time.perf_counter()
             cache.step_record(self.layer_id, idx, w, self.e_start, self.n_local)
+            if hv is not None:
+                got = cache.heavy_wait(self.layer_id, hv, _STEP_HEAVY, self.e_start)
+                if got:  # the kernels above skipped these pairs: add them now
+                    decode(x, idx, w, out, cache.pool, cache.fix_row(self.layer_id, got),
+                           cache.lay, self.swiglu_limit)
             st = cache.stats
             st["st_n"] = st.get("st_n", 0) + 1
             st["st_layer"] = st.get("st_layer", 0.0) + (tb - ta)

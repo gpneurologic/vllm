@@ -1080,6 +1080,143 @@ class StreamCache:
         self._submit(key, prio, bg=True)
         self.stats["bg_issued"] = self.stats.get("bg_issued", 0) + 1
 
+    # ---- VLLM_DS41_STEP_HEAVY=f: step mode, but a miss that carries >= f of some token's
+    # routing weight is read now and added by a top-up pass instead of skipped. Full skip
+    # broke ~1 in 3 thinking-mode tool calls (2026-12-06): the error builds up in the KV the
+    # model writes while generating. Light misses stay skipped (read in the background).
+    # Cost: one host wait per MoE layer (heavy_wait), on an event queued before the layer's
+    # expert kernels, so the host reads the shares while they run.
+    def heavy_check(self, layer: int, idx, w, lo: int, nl: int):
+        """Device: miss shares of this layer's local experts into a small buffer, copied to
+        pinned memory, then an event. Queue it before the layer's expert kernels."""
+        from .step_miss import record_misses
+
+        if getattr(self, "_hv_dev", None) is None or self._hv_dev.numel() < 2 * nl:
+            self._hv_dev = torch.zeros(2 * nl, dtype=torch.float32, device=self.device)
+            self._hv_host = torch.zeros(2 * nl, dtype=torch.float32, pin_memory=True)
+        d = self._hv_dev[: 2 * nl]
+        d.zero_()
+        record_misses(idx, w, self.slot_dev[layer], lo, nl, d)
+        self._hv_host[:nl].copy_(d[:nl], non_blocking=True)
+        ev = torch.xpu.Event()
+        ev.record()
+        return ev, nl
+
+    def heavy_wait(self, layer: int, hv, thr: float, lo: int) -> list[int]:
+        """Host: wait for heavy_check's copy; read the misses with share >= thr now.
+        Returns the experts now resident that the layer's kernels skipped (top-up)."""
+        ev, nl = hv
+        t0 = time.perf_counter()
+        ev.synchronize()
+        t1 = time.perf_counter()
+        st = self.stats
+        st["hv_n"] = st.get("hv_n", 0) + 1
+        st["hv_sync"] = st.get("hv_sync", 0.0) + (t1 - t0)
+        h = self._hv_host[:nl].numpy()
+        heavy = (h >= thr).nonzero()[0]
+        if heavy.size == 0:
+            return []
+        got = self._heavy_fetch(layer, [lo + int(i) for i in heavy.tolist()])
+        st["hv_layers"] = st.get("hv_layers", 0) + 1
+        st["hv_want"] = st.get("hv_want", 0) + int(heavy.size)
+        st["hv_got"] = st.get("hv_got", 0) + len(got)
+        st["hv_fetch"] = st.get("hv_fetch", 0.0) + (time.perf_counter() - t1)
+        return got
+
+    def _heavy_fetch(self, layer: int, experts: list[int]) -> list[int]:
+        """Make `experts` of `layer` resident now (demand reads ahead of background ones).
+
+        Runs right after an event sync that follows every kernel queued before this layer's
+        expert kernels. So quarantined slots are free, and a slot of another layer may be
+        taken (its row is pushed by step_layer before that layer runs again). A slot of this
+        layer is never taken: its queued kernels may still read it."""
+        st = self.stats
+        while self._quar:  # their events precede the one just synchronized
+            self.free_slots.append(self._quar.popleft()[0])
+        with self.staging.cv:
+            self.staging._reclaim(block=False)
+        got, fetches = [], []
+        for e in experts:
+            key = (layer, e)
+            if key in self.lru:
+                got.append(e)
+                continue
+            if key in self._landing_keys:  # copied into a slot, not published yet
+                ent = next(x for x in self._landing if x[0] == key)
+                self._landing.remove(ent)
+                self._landing_keys.discard(key)
+                ent[2].synchronize()
+                self.lru[key] = ent[1]
+                self.slot_cpu[layer, e] = ent[1]
+                self._dirty.add(layer)
+                got.append(e)
+                continue
+            f = self.inflight.get(key)
+            if f is not None and not f.started:
+                with self.qlock:  # a queued background read: re-queue it at demand priority
+                    if self._cancel_unstarted(f):
+                        if self.inflight.get(key) is f:
+                            del self.inflight[key]
+                        self._zombies.append(f)
+                        f = None
+            if f is None:
+                if not self.staging.free:
+                    st["hv_nobuf"] = st.get("hv_nobuf", 0) + 1
+                    continue
+                f = self._submit(key, -1)
+            fetches.append(f)
+        for f in fetches:
+            f.done.wait()
+        copied = []
+        for f in fetches:
+            if self.inflight.get(f.key) is f:
+                del self.inflight[f.key]
+            f.installed = True
+            if f.err is not None:
+                raise f.err
+            if f.cancel:
+                self.staging.release(f.buf)
+                continue
+            slot = self._heavy_slot(layer)
+            if slot < 0:
+                self.staging.release(f.buf)
+                st["hv_noslot"] = st.get("hv_noslot", 0) + 1
+                continue
+            with torch.xpu.stream(self.copy_stream):
+                self.pool[slot].copy_(self.staging.bufs[f.buf][: self.raw],
+                                      non_blocking=self.staging.pinned)
+                if self._owner is not None:
+                    self._owner[slot].fill_(f.key[0] * self.E + f.key[1])
+            copied.append((f, slot))
+        if copied:
+            ev = torch.xpu.Event()
+            ev.record(self.copy_stream)
+            for f, slot in copied:
+                if self.staging.pinned:
+                    self.staging.release_after(f.buf, ev)
+                else:
+                    self.staging.release(f.buf)
+                self.lru[f.key] = slot
+                self.slot_cpu[f.key[0], f.key[1]] = slot
+                got.append(f.key[1])
+            self._dirty.add(layer)  # pushed by the next step_layer; the top-up uses fix_row
+            st["read_bytes"] += self.block * len(copied)
+            torch.xpu.current_stream(self.device).wait_stream(self.copy_stream)
+        return got
+
+    def _heavy_slot(self, layer: int) -> int:
+        if self.free_slots:
+            return self.free_slots.pop()
+        for key in self.lru:  # least recently used first, any layer but this one
+            if key[0] != layer:
+                slot = self.lru.pop(key)
+                self.pf_keys.discard(key)
+                self.slot_cpu[key[0], key[1]] = -1
+                self._dirty.add(key[0])
+                self.stats["step_evict"] = self.stats.get("step_evict", 0) + 1
+                return slot
+        return -1
+
     def _evict_to_quarantine(self) -> bool:
         for key in self.lru:
             slot = self.lru.pop(key)
@@ -1467,6 +1604,15 @@ class StreamCache:
                         s.get("skip_heavy", 0), s.get("bg_issued", 0), s.get("step_install", 0),
                         s.get("step_evict", 0), s.get("step_retry", 0), len(self._quar),
                         len(self.free_slots), len(self._pending), bad, s.get("tab_push", 0))
+        if s.get("hv_n"):
+            n = s["hv_n"]
+            nl = max(s.get("hv_layers", 0), 1)
+            logger.info("expert step heavy (VLLM_DS41_STEP_HEAVY): %d layer waits, %.3f ms each; "
+                        "%d layers read %d of %d heavy misses (%.3f ms per such layer), "
+                        "%d without a staging buffer, %d without a slot", n, 1e3 * s["hv_sync"] / n,
+                        s.get("hv_layers", 0), s.get("hv_got", 0), s.get("hv_want", 0),
+                        1e3 * s.get("hv_fetch", 0.0) / nl, s.get("hv_nobuf", 0),
+                        s.get("hv_noslot", 0))
         if s.get("skipped"):
             logger.info("expert skip-miss: %d experts skipped in decode, %d background reads queued, "
                         "%d heavy misses read instead (VLLM_DS41_SKIP_MAX_FRAC), %d read in short prefill steps",
