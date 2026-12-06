@@ -62,7 +62,8 @@ def _local_id(ids_ptr, map_ptr, t, k, TOPK: tl.constexpr, HAS_MAP: tl.constexpr,
               local_base, num_local):
     gid = tl.load(ids_ptr + t * TOPK + k)
     if HAS_MAP:
-        lid = tl.load(map_ptr + gid)
+        # -1 marks a padding row (VLLM_MOE_SKIP_PADDING): no expert.
+        lid = tl.where(gid >= 0, tl.load(map_ptr + gid, mask=gid >= 0, other=-1), -1)
     else:
         lid = gid - local_base
         lid = tl.where((lid >= 0) & (lid < num_local), lid, -1)

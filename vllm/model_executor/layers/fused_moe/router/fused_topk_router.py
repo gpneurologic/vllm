@@ -5,6 +5,7 @@ from collections.abc import Callable
 import torch
 
 import vllm._custom_ops as ops
+from vllm.platforms import current_platform
 from vllm._aiter_ops import rocm_aiter_ops
 from vllm.distributed.eplb.eplb_state import EplbLayerState
 from vllm.model_executor.layers.fused_moe.config import (
@@ -24,6 +25,21 @@ def vllm_topk_softmax(
     gating_output: torch.Tensor,
     renormalize: bool = False,
 ) -> tuple[torch.Tensor, ...]:
+    if current_platform.is_xpu():
+        from vllm.model_executor.layers.fused_moe.router import xpu_topk_softmax
+
+        if xpu_topk_softmax.applies(
+            topk_weights, topk_indices, token_expert_indices, gating_output
+        ):
+            xpu_topk_softmax.topk_softmax(
+                topk_weights,
+                topk_indices,
+                token_expert_indices,
+                gating_output,
+                renormalize,
+                get_moe_padding_mask(topk_indices.shape[0]),
+            )
+            return topk_weights, topk_indices
     ops.topk_softmax(
         topk_weights,
         topk_indices,

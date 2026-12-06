@@ -168,12 +168,7 @@ class XPUExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
                 gemm1_clamp_limit=self.gemm1_clamp_limit,
             )
         assert self.fused_moe_impl is not None
-        if self.moe_config.ep_size > 1:
-            # Avoid topk_ids = -1, remap them to an
-            # expert not owned by this rank so they are skipped.
-            sentinel = global_num_experts - 1 if self.moe_config.ep_rank == 0 else 0
-            topk_ids = torch.where(topk_ids < 0, sentinel, topk_ids)
-        if (
+        use_decode = (
             _moe_decode.applies(hidden_states.shape[0])
             and getattr(self.fused_moe_impl, "is_int4", False)
             and getattr(self.fused_moe_impl, "_uses_xe2", False)
@@ -184,7 +179,14 @@ class XPUExperts(LoRAExpertsMixin, mk.FusedMoEExpertsModular):
             and self.gemm1_clamp_limit is None
             and activation == MoEActivation.SILU
             and hidden_states.dtype == torch.bfloat16
-        ):
+        )
+        if self.moe_config.ep_size > 1 and not use_decode:
+            # Avoid topk_ids = -1, remap them to an
+            # expert not owned by this rank so they are skipped.
+            # (The decode kernel takes -1 as "no expert" itself.)
+            sentinel = global_num_experts - 1 if self.moe_config.ep_rank == 0 else 0
+            topk_ids = torch.where(topk_ids < 0, sentinel, topk_ids)
+        if use_decode:
             # A few tokens: GEMV-style kernels over the same relayouted
             # weights beat the grouped GEMM (see xpu_moe_decode.py).
             _moe_decode.moe_decode(
