@@ -264,6 +264,17 @@ def gather_rows(jobs: list, outs: list | None = None) -> list:
 # with MADV_WILLNEED (the kernel runs those NVMe reads in parallel; no thread hand-offs), one
 # gather into one buffer, one upload. The per-table path does each of these table by table.
 _ENGRAM_BATCH = os.environ.get("VLLM_DS41_ENGRAM_BATCH", "0") == "1"
+# VLLM_DS41_ENGRAM_NATIVE=1 (default; 2026-12-06): lookup_all reads the rows of a lookup of at
+# least VLLM_DS41_ENGRAM_NATIVE_MIN rows (default 256: prefill chunks) with C threads
+# (engram_native: buffered pread straight into the rows, up to VLLM_DS41_ENGRAM_THREADS reads
+# in flight, GIL released, each distinct row once). The mmap path (MADV_WILLNEED per row, then
+# a gather) depends on free RAM: with ~6 GB free (normal after some use) the pages read ahead
+# are evicted before the gather touches them, and it faults every row in again one at a time
+# (~19k faults/s per worker, ~57k IOPS on a drive that does far more): 1-1.8M major faults per
+# worker and TTFT 118 s for a 60k-token prompt, vs ~7 faults and 59 s here (phase 29, 2026-12-06).
+# Smaller lookups (decode) keep the mmap path.
+_ENGRAM_NATIVE = os.environ.get("VLLM_DS41_ENGRAM_NATIVE", "1") == "1"
+_ENGRAM_NATIVE_MIN = int(os.environ.get("VLLM_DS41_ENGRAM_NATIVE_MIN", "256"))
 _PAGE = mmap.PAGESIZE
 
 
@@ -277,6 +288,27 @@ def _willneed(files: "CheckpointFiles", name: str, ids: np.ndarray) -> None:
     a = s & ~(_PAGE - 1)
     for p, ln in zip(a.tolist(), (s + rb - a).tolist()):
         mm.madvise(mmap.MADV_WILLNEED, p, ln)
+
+
+def _native_gather(tables, segs, buf: np.ndarray, W: int, S: int) -> None:
+    """lookup_all's gather with engram_native: each table's distinct rows (weights | scales)
+    read by C threads into one array per table, then expanded into `buf` [n, W + S]."""
+    from .engram_native import gather
+
+    jobs, expand = [], []
+    for t, (o, m, ids, _) in zip(tables, segs):
+        if not m:
+            continue
+        u, inv = np.unique(ids, return_inverse=True)  # sorted: ascending file offsets
+        tmp = np.empty((len(u), W + S), dtype=np.uint8)
+        for name, col, rb in ((t.wname, 0, W), (t.sname, W, S)):
+            f, off, nb, _, shape = t.files.index[name]
+            assert nb // shape[0] == rb, (name, nb, shape, rb)
+            jobs.append((t.files.paths[f], off, rb, u, tmp[:, col:], W + S))
+        expand.append((o, m, tmp, inv.reshape(-1)))
+    gather(jobs, _ENGRAM_THREADS)
+    for o, m, tmp, inv in expand:
+        np.take(tmp, inv, axis=0, out=buf[o:o + m])
 
 
 @eager_break_during_capture
@@ -326,6 +358,7 @@ def lookup_all(tables: tuple, *args) -> None:
     if _ENGRAM_TIMING:
         t1 = time.perf_counter()
         f0 = resource.getrusage(resource.RUSAGE_SELF).ru_majflt
+    native = _ENGRAM_NATIVE and len(flat) >= _ENGRAM_NATIVE_MIN
     segs, o = [], 0
     for t, m in zip(tables, sizes):
         ids = flat[o:o + m]
@@ -334,16 +367,19 @@ def lookup_all(tables: tuple, *args) -> None:
             ids = np.where(bad, 0, ids)  # graph capture's dummy hashes; real ones are in range
         else:
             bad = None
-        if m:
+        if m and not native:
             _willneed(t.files, t.wname, ids)
             _willneed(t.files, t.sname, ids)
         segs.append((o, m, ids, bad))
         o += m
     buf = np.empty((len(flat), W + S), dtype=np.uint8)
-    for t, (o, m, ids, _) in zip(tables, segs):
-        if m:
-            buf[o:o + m, :W] = t.files.table(t.wname)[ids]
-            buf[o:o + m, W:] = t.files.table(t.sname)[ids]
+    if native:
+        _native_gather(tables, segs, buf, W, S)
+    else:
+        for t, (o, m, ids, _) in zip(tables, segs):
+            if m:
+                buf[o:o + m, :W] = t.files.table(t.wname)[ids]
+                buf[o:o + m, W:] = t.files.table(t.sname)[ids]
     if _ENGRAM_TIMING:
         t2 = time.perf_counter()
         f1 = resource.getrusage(resource.RUSAGE_SELF).ru_majflt
