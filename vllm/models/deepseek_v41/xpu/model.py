@@ -156,7 +156,15 @@ def _expert_range(n_routed: int, tp: int, rank: int, layer: int) -> tuple[int, i
     VLLM_DS41_EXPERT_SPLIT="63,64,65;63,65,64" gives per-rank counts, one
     pattern per layer, cycled. It evens out free memory when a card carries
     extra fixed overhead (card 0 gets ~185 MiB more driver memory from every
-    vLLM process). Unset or malformed: an even split."""
+    vLLM process). Unset or malformed: an even split.
+
+    Expert-sliced stream folder (stream.slices() == tp): every rank runs all experts, each on
+    its slice of the intermediate dimension, so the range is all of them."""
+    if expert_stream.enabled() and expert_stream.slices() > 1:
+        if expert_stream.slices() != tp:
+            raise RuntimeError(f"DeepSeek V4.1: the expert stream has {expert_stream.slices()} "
+                               f"slices per expert but tensor parallel size is {tp}")
+        return 0, n_routed
     spec = os.environ.get("VLLM_DS41_EXPERT_SPLIT", "").strip()
     if spec:
         pats = [[int(c) for c in pat.split(",")] for pat in spec.split(";") if pat.strip()]
@@ -239,7 +247,9 @@ class XpuOffloadMoE(nn.Module):
 
     With TP > 1 the routed experts are split over the TP ranks (expert
     parallel): each rank runs its own experts on all tokens and the partial
-    sums are added by one all-reduce together with the shared expert's."""
+    sums are added by one all-reduce together with the shared expert's. With an
+    expert-sliced stream folder each rank runs every expert on its slice of the
+    intermediate dimension instead (stream.py), and the same all-reduce adds the slices."""
 
     def __init__(self, vllm_config: VllmConfig, prefix: str):
         super().__init__()

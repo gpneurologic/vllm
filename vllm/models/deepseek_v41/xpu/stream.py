@@ -16,7 +16,8 @@ prefetch round replaces them).
 Settings:
   VLLM_DS41_STREAM_DIR      folder with layout.json + experts_fp4.bin (on = set)
   VLLM_DS41_STREAM_SLOTS    slots per layer on this rank (on average; the LRU
-                            is global), total = slots * layers
+                            is global), total = slots * layers; counted in whole
+                            experts (an expert-sliced folder gets slices * that)
                             (0 / unset: size from VLLM_DS41_STREAM_GB)
   VLLM_DS41_STREAM_GB       pool size in GiB per rank (default 16)
   VLLM_DS41_READ_THREADS    reader threads (default 8 with skip/step mode, else 16)
@@ -31,6 +32,18 @@ Settings:
                             piece within each expert (with READ_PIECES a
                             multiple of the weight sum), so all drives read
                             each miss at once.
+
+Expert-sliced folders (tools/ds41_split_experts.py, layout.json "slices" = TP size): every
+expert is cut along its intermediate dimension into one slice per rank (gate/up rows and the
+down projection's superblock columns, no requantization). Each rank then streams slice <rank>
+of all experts and runs every routed pair on it; the all-reduce that already follows the MoE
+adds the slices up. Keys stay (layer, expert); a slot holds one slice. The cards do equal
+expert work in every layer instead of waiting for the one whose whole experts were routed
+most (~1.7 ms per decode step on real routing, 2026-12-05). Measured 2026-12-06 (phase 29,
+with batched step housekeeping): one chat decodes ~5% faster (-3..+10% per test), two chats the
+same, prefill ~22% slower (3x the expert launches and reads per card: 60k-token prompt 71 s vs
+58 s), so production keeps whole experts. Sliced mode triples the per-card step housekeeping;
+it was host-bound until that was batched (VLLM_DS41_STEP_EVERY / STEP_BATCH_PUSH).
 """
 from __future__ import annotations
 
@@ -170,6 +183,20 @@ def enabled() -> bool:
     return bool(STREAM_DIR)
 
 
+_SLICES: list = []
+
+
+def slices() -> int:
+    """Slices per expert in VLLM_DS41_STREAM_DIR (1 = whole experts, split over the ranks by
+    expert id; S = every rank streams its 1/S slice of every expert)."""
+    if not _SLICES:
+        n = 1
+        if STREAM_DIR:
+            n = int(json.load(open(os.path.join(STREAM_DIR, "layout.json"))).get("slices", 1))
+        _SLICES.append(n)
+    return _SLICES[0]
+
+
 class _Staging:
     """Pinned host buffers (4 KiB aligned for O_DIRECT), reused once the copy
     that read from them has finished."""
@@ -236,6 +263,19 @@ class StreamCache:
         self.L = n_layers
         self.block = self.lay["block_bytes"]
         self.raw = self.lay["raw_bytes"]
+        # Expert-sliced folder: this rank reads slice <rank> of each expert, at
+        # ((layer * E + e) * S + rank) * block (see the module docstring).
+        self.S = int(self.lay.get("slices", 1))
+        self.rank = 0
+        if self.S > 1:
+            from vllm.distributed import (get_tensor_model_parallel_rank,
+                                          get_tensor_model_parallel_world_size)
+
+            tp = get_tensor_model_parallel_world_size()
+            if tp != self.S:
+                raise RuntimeError(f"DeepSeek V4.1 stream: {folder} holds {self.S} slices per "
+                                   f"expert, but tensor parallel size is {tp}")
+            self.rank = get_tensor_model_parallel_rank()
         self.device = device
         path = os.path.join(folder, self.lay.get("file", "experts_fp4.bin"))
         files = [(path, int(os.environ.get("VLLM_DS41_STREAM_WEIGHT", "3")))]
@@ -261,7 +301,7 @@ class StreamCache:
         self.fd = self.fds[0]
         slots = int(os.environ.get("VLLM_DS41_STREAM_SLOTS", "0") or 0)
         if slots > 0:
-            n_slots = slots * n_layers
+            n_slots = slots * n_layers * self.S  # whole-expert count; slots hold slices
         else:
             gb = float(os.environ.get("VLLM_DS41_STREAM_GB", "16"))
             n_slots = int(gb * 2**30) // self.raw
@@ -284,7 +324,12 @@ class StreamCache:
                           and os.environ.get("VLLM_DS41_SKIP_MISS", "1") == "1")
         self.step_noinstall = os.environ.get("VLLM_DS41_STEP_NOINSTALL", "0") == "1"
         self.step_heavy = float(os.environ.get("VLLM_DS41_SKIP_MAX_FRAC", "0.15") or 0)
-        self.step_reserve = int(os.environ.get("VLLM_DS41_STEP_RESERVE", "8"))
+        self.step_reserve = int(os.environ.get("VLLM_DS41_STEP_RESERVE", str(8 * self.S)))
+        # Housekeeping batches (see step_layer): run at every Nth MoE layer; changed table
+        # rows pushed once per run, evictions / installs of a run share one event.
+        self.step_every = max(1, int(os.environ.get("VLLM_DS41_STEP_EVERY", "4")))
+        self.batch_push = os.environ.get("VLLM_DS41_STEP_BATCH_PUSH", "1") == "1"
+        self._tabs: list = []           # [pinned [L, E] table, event or None] for whole pushes
         self._owner = None
         self._bad = None
         if os.environ.get("VLLM_DS41_STEP_MISS_CHECK", "0") == "1":
@@ -301,7 +346,7 @@ class StreamCache:
         self._landing: deque = deque()  # (key, slot, event): copy issued, table entry not yet
         self._landing_keys: set = set()
         self.step_twophase = os.environ.get("VLLM_DS41_STEP_TWOPHASE", "1") == "1"
-        n_staging = int(os.environ.get("VLLM_DS41_STAGING", "32"))
+        n_staging = int(os.environ.get("VLLM_DS41_STAGING", str(32 * self.S)))  # same bytes
         self.p2p = None
         if os.environ.get("VLLM_DS41_P2P", "1") == "1":
             self._setup_p2p(files, n_staging)
@@ -325,7 +370,8 @@ class StreamCache:
         # 8 threads keep decode (28.1 vs 28.9 at 4) and give the best prefill (423/373/375 tok/s).
         bg_reads = self.step_mode or os.environ.get("VLLM_DS41_SKIP_MISS", "1") == "1"
         self.n_threads = int(os.environ.get("VLLM_DS41_READ_THREADS", "8" if bg_reads else "16"))
-        n_pc = max(1, int(os.environ.get("VLLM_DS41_READ_PIECES", "8")))
+        # (slices: 3 pieces of ~1.1 MB, about the piece size of a whole expert's 8)
+        n_pc = max(1, int(os.environ.get("VLLM_DS41_READ_PIECES", "8" if self.S == 1 else "3")))
         self.piece = ((self.raw + n_pc - 1) // n_pc + 4095) & ~4095
         self.pieces = [(p, min(self.piece, self.raw - p)) for p in range(0, self.raw, self.piece)]
         # Background reads (skip / step mode) use fewer, larger pieces, so a decode-time read
@@ -395,10 +441,12 @@ class StreamCache:
         else:
             for _ in range(self.n_threads):
                 threading.Thread(target=self._reader, daemon=True).start()
-        logger.info("DeepSeek V4.1 expert streaming: %s, %d slots (%.1f per layer, %.1f GiB) "
+        logger.info("DeepSeek V4.1 expert streaming: %s, %d slots (%.1f per layer, %.1f GiB%s) "
                     "on %s, %d %sreader threads, %d %s staging buffers", ",".join(
                         f"{p}x{wt}" for p, wt in files), n_slots,
-                    n_slots / n_layers, n_slots * self.raw / 2**30, device, self.n_threads,
+                    n_slots / n_layers, n_slots * self.raw / 2**30,
+                    f", slice {self.rank} of {self.S} per expert" if self.S > 1 else "",
+                    device, self.n_threads,
                     "native " if self._nr is not None else "",
                     len(self.staging.bufs), "pinned" if self.staging.pinned else "pageable")
         _malloc_trim("stream init")
@@ -465,6 +513,10 @@ class StreamCache:
             self.byp = False
             self.h = 0              # native reader handle
 
+    def _gi(self, key) -> int:
+        """Block index of this rank's copy of expert key = (layer, e) in the file."""
+        return (key[0] * self.E + key[1]) * self.S + self.rank
+
     def _submit(self, key, prio: int, bg: bool = False):
         pcs = self.bg_pieces if bg else self.pieces
         f = self._Fetch(key, prio, self.pf_round, len(pcs))
@@ -472,7 +524,7 @@ class StreamCache:
         f.bg = bg
         f.buf = self.staging.get()
         if self._nr is not None:
-            gi = key[0] * self.E + key[1]
+            gi = self._gi(key)
             fds, offs, lens, dsts = [], [], [], []
             for k, (p0, n) in enumerate(pcs):  # same striping as _reader
                 fds.append(self.fds[self.pattern[(k + gi) % len(self.pattern)]])
@@ -554,8 +606,7 @@ class StreamCache:
                 f.started = True
             try:
                 p0, n = f.pcs[k]
-                l, e = f.key
-                gi = l * self.E + e
+                gi = self._gi(f.key)
                 # Stripe within the expert: its pieces are spread over the
                 # files by weight (RAID-0 like), so one miss reads from all
                 # drives at once and the slower drive never straggles.
@@ -784,7 +835,7 @@ class StreamCache:
         then pinned staging, then an async copy into its slot)."""
         t0 = time.perf_counter()
         l, e = key
-        off = (l * self.E + e) * self.block
+        off = self._gi(key) * self.block
         mv = memoryview(self._sync_mm)
         want = (self.block + 4095) & ~4095
         got = 0
@@ -1000,10 +1051,12 @@ class StreamCache:
         if wait:
             ent["ev"].synchronize()
         st = self.stats
-        h = ent["host"]
+        h = ent["host"].numpy()  # pinned host copy, complete (event done): no torch ops per row
         for r, (layer, lo, nl) in enumerate(ent["rows"]):
-            used = torch.nonzero(h[r, nl: 2 * nl] > 0).flatten()  # ~6 per token, not all nl
-            shares = h[r, : nl][used].tolist()
+            used = (h[r, nl: 2 * nl] > 0).nonzero()[0]  # ~6 per token, not all nl
+            if used.size == 0:
+                continue
+            shares = h[r, used].tolist()
             for i, share in zip(used.tolist(), shares):
                 key = (layer, lo + i)
                 if key in self.lru:
@@ -1097,9 +1150,120 @@ class StreamCache:
         self._grec_steps += 1
         self.step_layer()
 
+    def _push_layers(self, layers) -> None:
+        """Slot-table rows of `layers` to the device (stream-ordered): row by row for one or
+        two rows, else the whole table in one copy (61 KB: one copy and one event instead of
+        a copy and an event per row)."""
+        if len(layers) <= 2:
+            for layer in layers:
+                self._row_push(layer)
+            return
+        for ent in self._tabs:
+            if ent[1] is None or ent[1].query():
+                break
+        else:
+            ent = [torch.empty(self.L, self.E, dtype=torch.int32, pin_memory=True), None]
+            self._tabs.append(ent)
+        ent[0].copy_(self.slot_cpu)
+        self.slot_dev.copy_(ent[0], non_blocking=True)
+        ev = torch.xpu.Event()
+        ev.record()
+        ent[1] = ev
+        self.stats["tab_push"] = self.stats.get("tab_push", 0) + 1
+
     def step_layer(self) -> None:
-        """Host work at the start of a step-mode MoE layer; never waits for the GPU."""
+        """Host work at the start of a step-mode MoE layer; never waits for the GPU.
+
+        Runs at every VLLM_DS41_STEP_EVERY-th call (default 4), and at any call that finds
+        rows the exact (prefill) path changed, which must reach the device before the next
+        decode kernels. Installs land up to N-1 layers later than with N = 1."""
         self._st_calls += 1
+        if self._st_calls % self.step_every and not self._dirty:
+            return
+        if not (self.batch_push and self.step_twophase):
+            self._step_layer_rowwise()
+            return
+        if self._st_calls % 8 == 0 or len(self.staging.free) <= 8:
+            with self.staging.cv:
+                self.staging._reclaim(block=False)
+        while self._quar and self._quar[0][1].query():
+            self.free_slots.append(self._quar.popleft()[0])
+        push = set(self._dirty)  # rows the exact (prefill) path changed
+        self._dirty.clear()
+        while self._landing and self._landing[0][2].query():
+            key, slot, _ = self._landing.popleft()  # data complete: publish without a wait
+            self._landing_keys.discard(key)
+            if key in self.lru:  # the exact (prefill) path read it meanwhile: slot unused
+                self.free_slots.append(slot)
+                continue
+            self.lru[key] = slot
+            self.slot_cpu[key[0], key[1]] = slot
+            push.add(key[0])
+        while self._pending and self._pending[0]["ev"].query():
+            self._process_record(self._pending.popleft())
+        n = len(self._retry)
+        while n and len(self.staging.free) > 4:
+            key, prio = self._retry.popleft()
+            n -= 1
+            if key not in self.lru and key not in self.inflight and key not in self._landing_keys:
+                self._submit(key, prio, bg=True)
+                self.stats["bg_issued"] = self.stats.get("bg_issued", 0) + 1
+        if self._zombies:
+            for z in [z for z in self._zombies if z.done.is_set()]:
+                self._zombies.remove(z)
+                self.staging.release(z.buf)
+        landed = [f for f in self.inflight.values() if f.bg and f.done.is_set()]
+        copied = []
+        for f in landed:
+            if not self.free_slots:
+                break
+            del self.inflight[f.key]
+            f.installed = True
+            if f.err is not None:
+                raise f.err
+            if f.cancel:
+                self.staging.release(f.buf)
+                continue
+            slot = self.free_slots.pop()
+            with torch.xpu.stream(self.copy_stream):
+                self.pool[slot].copy_(self.staging.bufs[f.buf][: self.raw],
+                                      non_blocking=self.staging.pinned)
+                if self._owner is not None:
+                    self._owner[slot].fill_(f.key[0] * self.E + f.key[1])
+            copied.append((f, slot))
+        if copied:
+            ev = torch.xpu.Event()  # one event after this run's copies
+            ev.record(self.copy_stream)
+            for f, slot in copied:
+                if self.staging.pinned:
+                    self.staging.release_after(f.buf, ev)
+                else:
+                    self.staging.release(f.buf)
+                self._landing.append((f.key, slot, ev))
+                self._landing_keys.add(f.key)
+            self.stats["read_bytes"] += self.block * len(copied)
+            self.stats["step_install"] = self.stats.get("step_install", 0) + len(copied)
+        evicted = []
+        while len(self.free_slots) + len(self._quar) + len(evicted) < self.step_reserve and self.lru:
+            key = next(iter(self.lru))
+            evicted.append(self.lru.pop(key))
+            self.pf_keys.discard(key)
+            self.slot_cpu[key[0], key[1]] = -1
+            push.add(key[0])
+        if push:
+            self._push_layers(push)
+        if evicted:
+            # one event after the table push: kernels queued before it may still read the
+            # evicted slots; later ones see -1. The slots are reused once it completed.
+            ev = torch.xpu.Event()
+            ev.record()
+            for slot in evicted:
+                self._quar.append((slot, ev))
+            self.stats["step_evict"] = self.stats.get("step_evict", 0) + len(evicted)
+        self._maybe_log()
+
+    def _step_layer_rowwise(self) -> None:
+        """step_layer as before VLLM_DS41_STEP_BATCH_PUSH (a push and an event per change)."""
         if self._st_calls % 8 == 0 or len(self.staging.free) <= 8:
             with self.staging.cv:
                 self.staging._reclaim(block=False)
@@ -1299,10 +1463,10 @@ class StreamCache:
             bad = int(self._bad.item()) if self._bad is not None else -1
             logger.info("expert step mode: %d misses skipped (%d heavy), %d reads, %d installs, "
                         "%d evictions, %d retries, quarantine %d, free %d, pending records %d, "
-                        "owner-tag mismatches %d", s.get("skipped", 0), s.get("skip_heavy", 0),
-                        s.get("bg_issued", 0), s.get("step_install", 0), s.get("step_evict", 0),
-                        s.get("step_retry", 0), len(self._quar), len(self.free_slots),
-                        len(self._pending), bad)
+                        "owner-tag mismatches %d, %d whole-table pushes", s.get("skipped", 0),
+                        s.get("skip_heavy", 0), s.get("bg_issued", 0), s.get("step_install", 0),
+                        s.get("step_evict", 0), s.get("step_retry", 0), len(self._quar),
+                        len(self.free_slots), len(self._pending), bad, s.get("tab_push", 0))
         if s.get("skipped"):
             logger.info("expert skip-miss: %d experts skipped in decode, %d background reads queued, "
                         "%d heavy misses read instead (VLLM_DS41_SKIP_MAX_FRAC), %d read in short prefill steps",
